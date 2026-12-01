@@ -286,6 +286,7 @@ details>summary:hover{color:var(--text) !important;}
 .rcal-day.edge{background:var(--accent);color:var(--accent-fg);font-weight:600;border-radius:6px;}
 .rcal-summary{margin-top:10px;font-size:13px;color:var(--muted);min-height:18px;}
 @keyframes modal-in{from{opacity:0;transform:translateY(8px) scale(.98);}to{opacity:1;transform:none;}}
+.submitted-tag{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--panel-2);border:1px solid var(--border);color:var(--muted);font-size:12px;white-space:nowrap;}
 .modal h3{margin:0 0 14px;font-size:16px;font-weight:700;letter-spacing:-.01em;}
 .field{margin-bottom:12px;display:flex;flex-direction:column;gap:4px;}
 .field label{font-size:12px;font-weight:600;color:var(--muted);}
@@ -5886,13 +5887,20 @@ function renderLeaveTab(){
 // Admin and manager both decide (a manager's fetch is already scoped to their own store by the
 // database's row rules, same as the employee list). Requests whose last day is already past are
 // tucked into a collapsed section -- still there for the record, just out of the way day to day.
+// "Demandé le" tag: when the request was submitted (created_at, set by the database).
+function submittedTag(ts){
+  if(!ts) return "";
+  var d=new Date(ts); if(isNaN(d)) return "";
+  var txt=pad2(d.getDate())+"."+pad2(d.getMonth()+1)+"."+d.getFullYear()+" "+pad2(d.getHours())+":"+pad2(d.getMinutes());
+  return "<span class='submitted-tag'>"+txt+"</span>";
+}
 function renderLeaveTabStaff(el){
   var canDecide=currentProfile.role==="admin" || currentProfile.role==="manager";
   var canDelete=currentProfile.role==="admin"; // delete outright -- stronger than approve/refuse, admin only
   // Overtime hour-log entries (a flexible employee going over their weekly target) show up here
   // alongside leave requests -- same "needs a decision" shape, just a different source table.
   var hourItems=hourLogs.filter(function(h){ return h.overtime; }).map(function(h){
-    return {_kind:"hours", id:h.id, employee_id:h.employee_id, type:"overtime", start_date:h.log_date, end_date:h.log_date, note:h.note, status:h.status, hours:h.hours};
+    return {_kind:"hours", id:h.id, employee_id:h.employee_id, type:"overtime", start_date:h.log_date, end_date:h.log_date, note:h.note, status:h.status, hours:h.hours, created_at:h.created_at};
   });
   var allItems=leaveRequests.map(function(r){ var c=clone(r); c._kind="leave"; return c; }).concat(hourItems);
   var html="<h2>Demandes de congé</h2>";
@@ -5927,14 +5935,14 @@ function renderLeaveTabStaff(el){
   var upcoming=live.filter(function(r){ return r.end_date>=today; }).sort(sortRank);
   var past=live.filter(function(r){ return r.end_date<today; }).sort(sortRank);
   function rowsTable(list){
-    var h="<table><thead><tr><th>Employé</th><th>Type</th><th>Du</th><th>Au</th><th># jours</th><th>Note</th><th>Statut</th>"+(canDecide?"<th></th>":"")+"</tr></thead><tbody>";
+    var h="<table><thead><tr><th>Employé</th><th>Type</th><th>Du</th><th>Au</th><th># jours</th><th>Note</th><th>Demandé le</th><th>Statut</th>"+(canDecide?"<th></th>":"")+"</tr></thead><tbody>";
     list.forEach(function(r){
       var emp=getEmployee(r.employee_id);
       var amount = r._kind==="hours" ? r.hours+"h" : (emp?countLeaveDays(emp, r.start_date, r.end_date):"—");
       h+="<tr data-req-kind='"+r._kind+"' data-req-id='"+r.id+"'><td>"+(emp?escAttr(emp.name):r.employee_id)+"</td>"+
         "<td>"+(typeLabels[r.type]||r.type)+"</td><td>"+r.start_date+"</td><td>"+r.end_date+"</td>"+
         "<td class='num'>"+amount+"</td>"+
-        "<td>"+escAttr(r.note||"")+"</td><td><span class='leave-status "+r.status+"'>"+LEAVE_STATUS_LABELS[r.status]+"</span>"+
+        "<td>"+escAttr(r.note||"")+"</td><td>"+submittedTag(r.created_at)+"</td><td><span class='leave-status "+r.status+"'>"+LEAVE_STATUS_LABELS[r.status]+"</span>"+
         (r.cancel_requested?" <span class='leave-status pending' title=\"L'employé(e) a demandé l'annulation de ce congé déjà approuvé\">Annulation demandée</span>":"")+"</td>";
       if(canDecide){
         var actions="";
