@@ -270,9 +270,19 @@ details>summary:hover{color:var(--text) !important;}
 .gaps-panel h4{margin:0 0 6px;color:var(--warn);font-size:12.5px;}
 
 /* Modals */
-.modal-overlay{position:fixed;inset:0;background:rgba(15,20,28,.45);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;z-index:100;animation:overlay-in .15s ease-out;}
+.modal-overlay{position:fixed;inset:0;background:rgba(15,20,28,.55);display:flex;align-items:center;justify-content:center;z-index:100;animation:overlay-in .15s ease-out;}
 .modal{background:var(--panel);border-radius:14px;padding:20px 22px;width:380px;max-width:92vw;max-height:85vh;overflow:auto;border:1px solid var(--border);box-shadow:var(--shadow-lg);animation:modal-in .18s cubic-bezier(.2,.8,.3,1);}
 @keyframes overlay-in{from{opacity:0;}to{opacity:1;}}
+.rcal-head{display:flex;align-items:center;justify-content:space-between;margin:4px 0 8px;font-weight:600;text-transform:capitalize;}
+.rcal-head .btn{padding:4px 10px;}
+.rcal-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:2px;user-select:none;}
+.rcal-dow{font-size:11px;color:var(--muted);text-align:center;padding:2px 0;font-weight:600;}
+.rcal-day{border:0;background:transparent;color:var(--text);border-radius:6px;padding:7px 0;font:inherit;cursor:pointer;text-align:center;}
+.rcal-day:hover{background:var(--accent-soft);}
+.rcal-day.today{box-shadow:inset 0 0 0 1px var(--border-strong);}
+.rcal-day.in-range{background:var(--accent-soft);border-radius:0;}
+.rcal-day.edge{background:var(--accent);color:var(--accent-fg);font-weight:600;border-radius:6px;}
+.rcal-summary{margin-top:10px;font-size:13px;color:var(--muted);min-height:18px;}
 @keyframes modal-in{from{opacity:0;transform:translateY(8px) scale(.98);}to{opacity:1;transform:none;}}
 .modal h3{margin:0 0 14px;font-size:16px;font-weight:700;letter-spacing:-.01em;}
 .field{margin-bottom:12px;display:flex;flex-direction:column;gap:4px;}
@@ -4269,15 +4279,11 @@ function renderStoreProfile(storeId){
       invalidateFixedSync(); saveState(); render(); renderSchedule();
     });
     el.querySelector("[data-action=add-temp]").addEventListener("click", function(){
-      var label=prompt("Nom de cette période spéciale (ex : Horaires de Noël)", "Horaires spéciaux");
-      if(label==null) return;
-      var from=prompt("Date de début (AAAA-MM-JJ)", dateStr(new Date()));
-      if(!from) return;
-      var to=prompt("Date de fin (AAAA-MM-JJ)", dateStr(new Date()));
-      if(!to) return;
-      var baseEntry=resolveStoreHoursEntry(store, from) || store.hoursHistory[0];
-      store.hoursHistory.push({id:uid(), effectiveFrom:from, effectiveTo:to, label:label, hoursByDow:JSON.parse(JSON.stringify(baseEntry.hoursByDow))});
-      invalidateFixedSync(); saveState(); render(); renderSchedule();
+      openSpecialPeriodModal(function(label, from, to){
+        var baseEntry=resolveStoreHoursEntry(store, from) || store.hoursHistory[0];
+        store.hoursHistory.push({id:uid(), effectiveFrom:from, effectiveTo:to, label:label, hoursByDow:JSON.parse(JSON.stringify(baseEntry.hoursByDow))});
+        invalidateFixedSync(); saveState(); render(); renderSchedule();
+      });
     });
 
     renderRulesTable(document.getElementById("sp-rules"), storeId);
@@ -5343,6 +5349,62 @@ function openCreateModal(storeId, ds, startTime, endTime){
     week.shifts.push({id:uid(), storeId:storeId, employeeId:empId, date:ds, start:s, end:e, source:"manual", locked:false, note:""});
     saveState(); root.innerHTML=""; renderSchedule();
   });
+}
+// Special opening period: a name plus a date range picked on a month calendar
+// (first click = first day, second click = last day; a third click starts over).
+function openSpecialPeriodModal(onSave){
+  var root=document.getElementById("modal-root");
+  var today=new Date(); today.setHours(0,0,0,0);
+  var view=new Date(today.getFullYear(), today.getMonth(), 1);
+  var from=null, to=null;
+  var html="<div class='modal-overlay'><div class='modal'><h3>Nouvelle période spéciale</h3>"+
+    "<div class='field'><label>Nom</label><input type='text' id='sp-label' value='Horaires spéciaux' placeholder='ex : Horaires de Noël'></div>"+
+    "<div class='field'><label>Période — cliquez le premier puis le dernier jour</label>"+
+    "<div class='rcal-head'><button class='btn' data-nav='-1' aria-label='Mois précédent'>‹</button><span id='rcal-title'></span><button class='btn' data-nav='1' aria-label='Mois suivant'>›</button></div>"+
+    "<div class='rcal-grid' id='rcal-grid'></div><div class='rcal-summary' id='rcal-summary'></div></div>"+
+    "<div class='modal-actions'><span></span><div style='display:flex;gap:8px'><button class='btn' data-action='cancel'>Annuler</button><button class='btn btn-primary' data-action='save' disabled>Enregistrer</button></div></div>"+
+    "</div></div>";
+  root.innerHTML=html;
+  var grid=document.getElementById("rcal-grid"), saveBtn=root.querySelector("[data-action=save]");
+  function fmt(d){ return d.toLocaleDateString("fr-FR",{weekday:"short", day:"numeric", month:"long", year:"numeric"}); }
+  function draw(){
+    document.getElementById("rcal-title").textContent=view.toLocaleDateString("fr-FR",{month:"long", year:"numeric"});
+    var h=["lun","mar","mer","jeu","ven","sam","dim"].map(function(d){return "<div class='rcal-dow'>"+d+"</div>";}).join("");
+    var lead=(view.getDay()+6)%7; // Monday-first
+    for(var i=0;i<lead;i++) h+="<div></div>";
+    var days=new Date(view.getFullYear(), view.getMonth()+1, 0).getDate();
+    for(var d=1; d<=days; d++){
+      var dt=new Date(view.getFullYear(), view.getMonth(), d), t=dt.getTime(), cls="rcal-day";
+      if(t===today.getTime()) cls+=" today";
+      if(from && t===from.getTime() || to && t===to.getTime()) cls+=" edge";
+      else if(from && to && t>from.getTime() && t<to.getTime()) cls+=" in-range";
+      h+="<button type='button' class='"+cls+"' data-day='"+d+"'>"+d+"</button>";
+    }
+    grid.innerHTML=h;
+    var sum=document.getElementById("rcal-summary");
+    sum.textContent = !from ? "Choisissez le premier jour." : !to ? "Du "+fmt(from)+" — choisissez le dernier jour." : "Du "+fmt(from)+" au "+fmt(to);
+    saveBtn.disabled=!(from && to);
+  }
+  grid.addEventListener("click", function(ev){
+    var b=ev.target.closest("[data-day]"); if(!b) return;
+    var dt=new Date(view.getFullYear(), view.getMonth(), +b.getAttribute("data-day"));
+    if(!from || to){ from=dt; to=null; }
+    else if(dt<from){ to=from; from=dt; }
+    else to=dt;
+    draw();
+  });
+  root.querySelectorAll("[data-nav]").forEach(function(b){
+    b.addEventListener("click", function(){ view=new Date(view.getFullYear(), view.getMonth()+(+b.getAttribute("data-nav")), 1); draw(); });
+  });
+  root.querySelector("[data-action=cancel]").addEventListener("click", function(){ root.innerHTML=""; });
+  saveBtn.addEventListener("click", function(){
+    if(!(from && to)) return;
+    var label=document.getElementById("sp-label").value.trim()||"Horaires spéciaux";
+    root.innerHTML="";
+    onSave(label, dateStr(from), dateStr(to));
+  });
+  draw();
+  var inp=document.getElementById("sp-label"); inp.focus(); inp.select();
 }
 function openShiftModal(shiftId, weekKey){
   var week=getWeek(weekKey);
