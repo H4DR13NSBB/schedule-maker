@@ -570,7 +570,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
         <button class="btn nav-arrow" id="btn-next-week" title="Semaine suivante" aria-label="Semaine suivante">›</button>
       </div>
       <button class="btn btn-sm" id="btn-today">Aujourd'hui</button>
-      <label class="freeze-toggle store-admin-ok" id="freeze-label" title="Une semaine figée ne peut plus être modifiée (grille, génération, horaires fixes). Cochée automatiquement à l'impression ; décochez pour modifier."><input type="checkbox" id="chk-freeze"> <span id="freeze-label-text">🔒 Verrouiller la semaine</span></label>
+      <label class="freeze-toggle store-admin-ok" id="freeze-label" title="Verrouille la semaine pour le magasin affiché : sa grille, la génération et les horaires fixes n'y changent plus. Les magasins imprimés sont verrouillés automatiquement ; décochez pour modifier."><input type="checkbox" id="chk-freeze"> <span id="freeze-label-text">🔒 Verrouiller la semaine</span></label>
       <div class="spacer"></div>
       <button class="btn btn-share store-admin-ok" id="btn-share" hidden>Partager</button>
       <button class="btn btn-primary" id="btn-print-all">Imprimer les magasins</button>
@@ -1108,7 +1108,38 @@ function weeksOfMonth(year, month){
   }
   return out;
 }
-function isWeekFrozen(weekKey){ var w=state.weeks[weekKey]; return !!(w && w.frozen); }
+/* "Verrouiller", per store: week.frozen = {storeId: true}. Weeks locked before it was per store
+   hold `true`, which still means every store. Keep in step with week_store_frozen() in schema.sql. */
+function isWeekStoreFrozen(weekKey, storeId){
+  var w=state.weeks[weekKey], f=w && w.frozen;
+  return f===true || !!(f && storeId && f[storeId]);
+}
+// Is every store of `scope` (store ids; null = every store) locked? Then there's nothing to touch.
+function isWeekFrozenFor(weekKey, scope){
+  var ids=scope || state.stores.map(function(st){ return st.id; });
+  return ids.length>0 && ids.every(function(id){ return isWeekStoreFrozen(weekKey, id); });
+}
+function frozenStoreIds(weekKey){
+  return state.stores.map(function(st){ return st.id; }).filter(function(id){ return isWeekStoreFrozen(weekKey, id); });
+}
+function setWeekStoresFrozen(weekKey, storeIds, on){
+  var w=getWeek(weekKey);
+  var f = w.frozen===true ? frozenStoreIds(weekKey).reduce(function(o, id){ o[id]=true; return o; }, {}) : (w.frozen || {});
+  storeIds.forEach(function(id){ if(on) f[id]=true; else delete f[id]; });
+  if(Object.keys(f).length) w.frozen=f; else delete w.frozen;
+  // Fixed patterns were not rebuilt in the store while it was locked: catch up now.
+  if(!on) delete w.fixedSynced;
+}
+// Runs fn (which may rebuild the whole week, every store) and then puts the shifts of the week's
+// locked stores back exactly as they were.
+function keepFrozenStores(weekKey, fn){
+  var ids=frozenStoreIds(weekKey);
+  if(!ids.length) return fn();
+  var kept=getWeek(weekKey).shifts.filter(function(s){ return ids.indexOf(s.storeId)>=0; });
+  var r=fn(), w=getWeek(weekKey);
+  w.shifts=w.shifts.filter(function(s){ return ids.indexOf(s.storeId)<0; }).concat(kept);
+  return r;
+}
 /* "Partager": until the admin (or a store admin) shares a week, plain managers and employees can't
    see its shifts at all -- the database's shift read rule checks week.shared[storeId] (see
    week_store_shared() in schema.sql). Each shared store keeps a fingerprint of its shifts at the
@@ -1124,8 +1155,16 @@ function storeShiftsSig(weekKey, storeId){
 // Keep in step with week_store_shared() in schema.sql.
 function isWeekStoreShared(weekKey, storeId){ var w=state.weeks[weekKey]; return !!(w && w.shared && w.shared[storeId]); }
 // Plain managers (and employees) can't see a week nobody has shared yet: nothing to edit there either.
-function isWeekHiddenForMe(weekKey){
-  return isManager() && !isStoreAdmin() && !(currentProfile.store_ids||[]).some(function(id){ return isWeekStoreShared(weekKey, id); });
+// With `storeId`, about that one store: is it hidden from me?
+function isWeekHiddenForMe(weekKey, storeId){
+  if(!isManager() || isStoreAdmin()) return false;
+  if(storeId) return !isWeekStoreShared(weekKey, storeId);
+  return !(currentProfile.store_ids||[]).some(function(id){ return isWeekStoreShared(weekKey, id); });
+}
+// "Partager" and "Verrouiller" act on the store shown in the grid, if I may print (manage) it.
+function currentManagedStores(){
+  var id=state.ui.currentStoreId;
+  return myPrintStores().filter(function(st){ return st.id===id; });
 }
 // "none" | "shared" | "changed" over the given stores. A sig of "" (weeks already sent before this
 // feature existed, marked shared by schema.sql) counts as matching.
@@ -1154,11 +1193,12 @@ function renderShareButton(){
   var may=ONLINE && hasAdminAccess();
   btn.hidden=!may;
   var notice=document.getElementById("unshared-notice");
-  var hidden=isWeekHiddenForMe(state.ui.currentWeekKey);
+  var hidden=isWeekHiddenForMe(state.ui.currentWeekKey, state.ui.currentStoreId);
   notice.hidden=!hidden;
-  if(hidden) notice.textContent="Le planning de cette semaine n'a pas encore été partagé.";
-  if(!may) return;
-  var wk=state.ui.currentWeekKey, stores=myPrintStores(), w=getWeek(wk);
+  if(hidden) notice.textContent="Le planning de ce magasin n'a pas encore été partagé pour cette semaine.";
+  var wk=state.ui.currentWeekKey, stores=currentManagedStores(), w=getWeek(wk);
+  if(!stores.length) btn.hidden=true;
+  if(btn.hidden) return;
   // Weeks shared before fingerprints existed: take today's shifts as the reference, once.
   if(!isAdminLight() && stores.some(function(st){ return w.shared && w.shared[st.id] && !w.shared[st.id].sig; })){
     stores.forEach(function(st){ if(w.shared && w.shared[st.id] && !w.shared[st.id].sig) w.shared[st.id].sig=storeShiftsSig(wk, st.id); });
@@ -1168,13 +1208,12 @@ function renderShareButton(){
   btn.classList.toggle("shared", status==="shared");
   btn.classList.toggle("changed", status==="changed");
   btn.textContent = status==="shared" ? "✓ Partagé" : status==="changed" ? "Partager les modifications" : "Partager";
-  var sharedNames=stores.filter(function(st){ return isWeekStoreShared(wk, st.id); }).map(function(st){ return st.name; });
-  btn.title = status==="shared" ? "Visible par les gérants et les employés. Cliquez pour retirer le partage." :
-    status==="changed" ? "La semaine a été modifiée depuis le partage : les gérants et employés voient déjà ces modifications, cliquez pour les valider." :
-    sharedNames.length ? "Partagé pour : "+sharedNames.join(", ")+". Cliquez pour partager tous les magasins." :
-    "Les gérants et les employés ne voient pas encore cette semaine. Cliquez pour la partager.";
+  var name=stores[0].name;
+  btn.title = status==="shared" ? name+" : visible par les gérants et les employés. Cliquez pour retirer le partage." :
+    status==="changed" ? name+" a été modifié depuis le partage : les gérants et employés voient déjà ces modifications, cliquez pour les valider." :
+    "Les gérants et les employés ne voient pas encore le planning de "+name+" cette semaine. Cliquez pour le partager.";
 }
-var FROZEN_MSG="Cette semaine est figée (déjà imprimée / envoyée). Décochez « Semaine figée » en haut pour la modifier.";
+var FROZEN_MSG="Cette semaine est verrouillée pour ce magasin (déjà imprimée / envoyée). Cliquez sur « Déverrouiller la semaine » en haut pour la modifier.";
 // `scope`, when given, restricts the check to those store id(s) -- generation only ever touches the
 // currently selected store, so "already has a proposal" shouldn't be triggered by another store's.
 function weekHasAutoShifts(weekKey, scope){
@@ -1183,7 +1222,7 @@ function weekHasAutoShifts(weekKey, scope){
 }
 // Weeks after `weekKey` that already hold a generated proposal.
 function laterGeneratedWeeks(weekKey, scope){
-  return Object.keys(state.weeks).filter(function(k){ return k>weekKey && weekHasAutoShifts(k, scope) && !isWeekFrozen(k); }).sort();
+  return Object.keys(state.weeks).filter(function(k){ return k>weekKey && weekHasAutoShifts(k, scope) && !isWeekFrozenFor(k, scope); }).sort();
 }
 function planFreeSaturdays(year, month, inRangeWeeks, assigned, notPossible){
   var saturdays=saturdaysInMonth(year, month).map(dateStr);
@@ -1216,8 +1255,9 @@ function planFreeSaturdays(year, month, inRangeWeeks, assigned, notPossible){
   });
 }
 function generateWeeks(weekKeys){
-  var frozen=weekKeys.filter(isWeekFrozen);
-  weekKeys=weekKeys.filter(function(wk){ return !isWeekFrozen(wk); }).sort(); // frozen weeks count as they are, never regenerated
+  var scope=genGuardScope();
+  var frozen=weekKeys.filter(function(wk){ return isWeekFrozenFor(wk, scope); });
+  weekKeys=weekKeys.filter(function(wk){ return !isWeekFrozenFor(wk, scope); }).sort(); // frozen weeks count as they are, never regenerated
   weekKeys.forEach(function(wk){ materializeFixedPatterns(wk); });
   var months=[];
   weekKeys.forEach(function(wk){
@@ -1235,7 +1275,7 @@ function generateWeeks(weekKeys){
       (assigned[ds]||[]).forEach(function(empId){ blocked.push({employeeId:empId, date:ds, start:0, end:1440}); });
     });
     applyAutoCarryOver(wk); // after the previous week of the run is done, so gaps chain through
-    gaps=gaps.concat(generateDraft(wk, true, blocked).gaps);
+    gaps=gaps.concat(keepFrozenStores(wk, function(){ return generateDraft(wk, true, blocked); }).gaps);
   });
   var violators=[];
   months.forEach(function(m){
@@ -1306,7 +1346,7 @@ function runGeneration(baseWeeks, scopeLabel, askLater, skipWarning){
   }
   if(!askLater){
     // Weeks of the range (other than the one shown) that already hold a proposal get completed too.
-    var touched=baseWeeks.filter(function(wk){ return wk!==state.ui.currentWeekKey && weekHasAutoShifts(wk, guardScope) && !isWeekFrozen(wk); });
+    var touched=baseWeeks.filter(function(wk){ return wk!==state.ui.currentWeekKey && weekHasAutoShifts(wk, guardScope) && !isWeekFrozenFor(wk, guardScope); });
     if(touched.length && !skipWarning && !confirm("Les semaines "+touched.map(weekDisplay).join(", ")+" contiennent déjà une proposition : elles seront aussi complétées / ajustées (samedis libres compris). Les créneaux placés à la main sont conservés, et aucune autre semaine n'est modifiée.\n\nContinuer ?")) return;
     go(baseWeeks);
     return;
@@ -1622,7 +1662,7 @@ function mayWrite(entry){
   if(!currentProfile) return false;
   if(currentProfile.role==="admin") return true;
   if(currentProfile.role==="manager"){
-    if(entry.table==="shifts") return (currentProfile.store_ids||[]).indexOf(entry.row.store_id)>=0 && !isWeekFrozen(entry.row.week_key)
+    if(entry.table==="shifts") return (currentProfile.store_ids||[]).indexOf(entry.row.store_id)>=0 && !isWeekStoreFrozen(entry.row.week_key, entry.row.store_id)
       && (isStoreAdmin() || isWeekStoreShared(entry.row.week_key, entry.row.store_id)); // not shared yet: invisible to a plain manager
     if(entry.table==="config" && entry.row.key==="holidays") return true; // managers may add holidays for their own store
     if(entry.table==="config" && entry.row.key==="staffingRules") return isStoreAdmin(); // store admin only
@@ -2273,7 +2313,7 @@ function purgeShiftsOnClosedDays(weekKey){
 }
 function materializeFixedPatterns(weekKey){
   var week=getWeek(weekKey);
-  if(week.frozen || isWeekHiddenForMe(weekKey)) return; // a frozen week stays exactly as it was sent
+  if(isWeekFrozenFor(weekKey, null) || isWeekHiddenForMe(weekKey)) return; // a frozen week stays exactly as it was sent
   // An employee only ever sees the shifts the database lets them read. They can't read the weeks
   // table, so every week looks "not synced" to their page: building fixed patterns here would show
   // regular schedules in weeks nobody has shared yet.
@@ -2284,7 +2324,10 @@ function materializeFixedPatterns(weekKey){
   // "fixed" shifts and rebuild them from the current pattern + availability, so edits to the
   // pattern (times, an added break) and new absences/vacations are picked up too. A shift the
   // user has since edited by hand was already flipped to source "manual" and is left alone.
-  week.shifts = week.shifts.filter(function(s){ return s.source!=="fixed"; });
+  // A locked store keeps its shifts exactly as they are; the others are rebuilt.
+  var lockedIds=frozenStoreIds(weekKey);
+  var lockedShifts=week.shifts.filter(function(s){ return lockedIds.indexOf(s.storeId)>=0; });
+  week.shifts = week.shifts.filter(function(s){ return s.source!=="fixed" && lockedIds.indexOf(s.storeId)<0; });
   var dates=weekDates(weekKey);
   state.employees.forEach(function(emp){
     (emp.fixedPattern||[]).forEach(function(fp){
@@ -2307,6 +2350,7 @@ function materializeFixedPatterns(weekKey){
       });
     });
   });
+  if(lockedIds.length) week.shifts = week.shifts.filter(function(s){ return lockedIds.indexOf(s.storeId)<0; }).concat(lockedShifts);
   week.fixedSynced=true;
   saveState();
 }
@@ -4758,7 +4802,7 @@ var gridAxisStart=null;
 function renderSchedule(){
   materializeFixedPatterns(state.ui.currentWeekKey);
   refreshCarryOvers();
-  if(getWeek(state.ui.currentWeekKey).needsRebalance && !isWeekFrozen(state.ui.currentWeekKey) && !isWeekHiddenForMe(state.ui.currentWeekKey)) generateDraft(state.ui.currentWeekKey, true); // keeps existing shifts, tops people back up
+  if(getWeek(state.ui.currentWeekKey).needsRebalance && !isWeekFrozenFor(state.ui.currentWeekKey, null) && !isWeekHiddenForMe(state.ui.currentWeekKey)) keepFrozenStores(state.ui.currentWeekKey, function(){ generateDraft(state.ui.currentWeekKey, true); }); // keeps existing shifts, tops people back up
   renderWeekLabel();
   renderStoreTabs();
   updatePrintButtonLabel();
@@ -4777,7 +4821,7 @@ function updateMonthButtonLabel(){
 }
 function renderWeekLabel(){
   updateMonthButtonLabel();
-  var frozen=isWeekFrozen(state.ui.currentWeekKey);
+  var frozen=isWeekStoreFrozen(state.ui.currentWeekKey, state.ui.currentStoreId);
   document.getElementById("chk-freeze").checked=frozen;
   document.getElementById("freeze-label").classList.toggle("on", frozen);
   document.getElementById("freeze-label-text").textContent = frozen ? "🔓 Déverrouiller la semaine" : "🔒 Verrouiller la semaine";
@@ -5083,7 +5127,7 @@ function renderGrid(validation){
       attachBlockDrag(block, s, store.id, ds, body);
       block.addEventListener("click", function(ev){
         if(ev.__dragged) return;
-        if(isWeekFrozen(weekKey)){ alert(FROZEN_MSG); return; }
+        if(isWeekStoreFrozen(weekKey, store.id)){ alert(FROZEN_MSG); return; }
         openShiftModal(s.id, weekKey);
       });
       body.appendChild(block);
@@ -5131,8 +5175,8 @@ function attachEmployeeDrop(body, storeId, ds, axisStart, hours, weekKey){
     e.preventDefault();
     var empId=draggedEmployeeId; draggedEmployeeId=null;
     if(!empId) return;
-    if(isWeekFrozen(weekKey)){ alert(FROZEN_MSG); return; }
-    if(isWeekHiddenForMe(weekKey)) return; // not shared yet
+    if(isWeekStoreFrozen(weekKey, storeId)){ alert(FROZEN_MSG); return; }
+    if(isWeekHiddenForMe(weekKey, storeId)) return; // not shared yet
     var dropEmp=getEmployee(empId);
     if(isMandatorilyBlocked(empId, ds)){
       alert((dropEmp?dropEmp.name:"Cet employé")+" a un repos obligatoire ce jour-là. Choisissez un autre jour ou un autre employé.");
@@ -5172,7 +5216,7 @@ function attachEmployeeDrop(body, storeId, ds, axisStart, hours, weekKey){
 
 function startDrag(e, ctx){
   var weekKey=state.ui.currentWeekKey;
-  if(isWeekFrozen(weekKey) || isWeekHiddenForMe(weekKey)) return; // frozen (or not shared yet): no moving, resizing or drawing
+  if(isWeekStoreFrozen(weekKey, ctx.storeId) || isWeekHiddenForMe(weekKey, ctx.storeId)) return; // frozen (or not shared yet): no moving, resizing or drawing
   var week=getWeek(weekKey);
   var shift = ctx.shiftId ? week.shifts.find(function(s){return s.id===ctx.shiftId;}) : null;
   dragState={
@@ -6824,7 +6868,7 @@ function startApp(){
   document.getElementById("btn-today").addEventListener("click", function(){ state.ui.currentWeekKey=weekKeyOf(new Date()); saveState(); renderSchedule(); });
 
   document.getElementById("btn-sync-fixed").addEventListener("click", function(){
-    if(isWeekFrozen(state.ui.currentWeekKey)){ alert(FROZEN_MSG); return; }
+    if(isWeekStoreFrozen(state.ui.currentWeekKey, state.ui.currentStoreId)){ alert(FROZEN_MSG); return; }
     var week=getWeek(state.ui.currentWeekKey);
     var fixScope = genGuardScope();
     var fixSnapshot = fixScope ? week.shifts.filter(function(s){ return fixScope.indexOf(s.storeId)<0; }) : null;
@@ -6839,7 +6883,7 @@ function startApp(){
   // One button for both jobs: keeping existing auto shifts is identical to a fresh generation on a
   // week without a proposal, and on a week with one it fills the gaps without undoing manual tweaks.
   document.getElementById("btn-generate").addEventListener("click", function(){
-    if(isWeekFrozen(state.ui.currentWeekKey)){ alert(FROZEN_MSG); return; }
+    if(isWeekStoreFrozen(state.ui.currentWeekKey, state.ui.currentStoreId)){ alert(FROZEN_MSG); return; }
     runGeneration([state.ui.currentWeekKey], "Cette semaine", true);
   });
   // Month generation starts at the current week: earlier weeks of the month are left as they are.
@@ -6863,8 +6907,8 @@ function startApp(){
       if(scope==="rest-of-year") return wk>=cur && weekMonth(wk).year===year;
       return true;
     });
-    var frozen=weeks.filter(isWeekFrozen);
-    weeks=weeks.filter(function(wk){ return !isWeekFrozen(wk) && weekHasAutoShifts(wk, genGuardScope()); }).sort();
+    var frozen=weeks.filter(function(wk){ return isWeekFrozenFor(wk, genGuardScope()); });
+    weeks=weeks.filter(function(wk){ return !isWeekFrozenFor(wk, genGuardScope()) && weekHasAutoShifts(wk, genGuardScope()); }).sort();
     if(!weeks.length){ alert(frozen.length ? "Rien à effacer (semaine(s) figée(s) : "+frozen.map(weekDisplay).join(", ")+")." : "Aucune proposition à effacer sur cette période."); return; }
     var what = weeks.length===1 ? "la semaine "+weekDisplay(weeks[0]) : "les "+weeks.length+" semaines ("+weekDisplay(weeks[0])+" à "+weekDisplay(weeks[weeks.length-1])+")";
     if(!confirm("Effacer les créneaux générés automatiquement pour "+what+" ?"+(frozen.length?"\nLes semaines figées ("+frozen.map(weekDisplay).join(", ")+") ne sont pas touchées.":"")+"\nLes horaires fixes et les créneaux placés à la main restent.")) return;
@@ -6874,7 +6918,7 @@ function startApp(){
     var clearSnapshot = clearScope ? weeks.map(function(wk){
       var w=getWeek(wk); return {wk:wk, other:w.shifts.filter(function(s){ return clearScope.indexOf(s.storeId)<0; })};
     }) : null;
-    weeks.forEach(clearAutoShifts);
+    weeks.forEach(function(wk){ keepFrozenStores(wk, function(){ clearAutoShifts(wk); }); });
     if(clearSnapshot) clearSnapshot.forEach(function(sn){
       var w=getWeek(sn.wk); w.shifts = w.shifts.filter(function(s){ return clearScope.indexOf(s.storeId)>=0; }).concat(sn.other);
     });
@@ -6899,7 +6943,7 @@ function startApp(){
         var isAdmin=!currentProfile || currentProfile.role==="admin"; // offline: single user, treated as admin
         if(isAdmin && !isAdminLight()){
           getWeek(state.ui.currentWeekKey).printedAt=new Date().toISOString();
-          getWeek(state.ui.currentWeekKey).frozen=true; // a printed / sent week is locked until unticked
+          setWeekStoresFrozen(state.ui.currentWeekKey, myPrintStores().map(function(st){ return st.id; }), true); // a printed / sent week is locked until unlocked
           renderSchedule();
           saveState();
           saveJSONFile(stampedFileName("save"), true);
@@ -6909,23 +6953,24 @@ function startApp(){
       }, true);
   });
   document.getElementById("btn-share").addEventListener("click", function(){
-    var wk=state.ui.currentWeekKey, stores=myPrintStores();
+    var wk=state.ui.currentWeekKey, stores=currentManagedStores();
+    if(!stores.length) return;
     var status=weekShareStatus(wk, stores);
     // The page's own dialog, not confirm(): some browsers silently answer "Annuler" to confirm().
     function done(){ saveState(); renderSchedule(); }
     if(status==="shared"){
-      askChoice("Partagé", "Les gérants et les employés voient le planning de "+weekDisplay(wk)+".",
+      askChoice("Partagé", "Les gérants et les employés voient le planning de "+stores[0].name+" pour "+weekDisplay(wk)+".",
         [{label:"Retirer le partage", value:"unshare"}], function(){ unshareWeek(wk, stores); done(); });
     } else {
-      var text = status==="changed" ? "La semaine "+weekDisplay(wk)+" a été modifiée depuis son partage." :
-        "Les gérants et les employés pourront voir le planning de "+weekDisplay(wk)+" ("+stores.map(function(st){ return st.name; }).join(", ")+").";
+      var text = status==="changed" ? "Le planning de "+stores[0].name+" pour "+weekDisplay(wk)+" a été modifié depuis son partage." :
+        "Les gérants et les employés pourront voir le planning de "+stores[0].name+" pour "+weekDisplay(wk)+".";
       askChoice("Partager", text,
         [{label: status==="changed" ? "Valider les modifications" : "Partager la semaine", value:"share"}], function(){ shareWeek(wk, stores); done(); });
     }
   });
   document.getElementById("chk-freeze").addEventListener("change", function(e){
-    var week=getWeek(state.ui.currentWeekKey);
-    if(e.target.checked) week.frozen=true; else delete week.frozen;
+    if(!state.ui.currentStoreId){ e.target.checked=false; return; }
+    setWeekStoresFrozen(state.ui.currentWeekKey, [state.ui.currentStoreId], e.target.checked);
     saveState(); renderSchedule();
   });
 
