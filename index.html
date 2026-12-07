@@ -1667,6 +1667,10 @@ function mayWrite(entry){
     if(entry.table==="config" && entry.row.key==="holidays") return true; // managers may add holidays for their own store
     if(entry.table==="config" && entry.row.key==="staffingRules") return isStoreAdmin(); // store admin only
     if(entry.table==="stores") return isStoreAdmin() && (currentProfile.store_ids||[]).indexOf(entry.row.id)>=0;
+    // a store admin's Verrouiller / Partager live in the week row (the "weeks" policy lets them write
+    // it) -- without this, unlocking a week only happened locally: the server kept it locked and
+    // then refused every shift added to it.
+    if(entry.table==="weeks") return isStoreAdmin();
     // managers may add/change absences for their own employees; a store admin may change the whole
     // record. state.employees for a manager only ever contains rows the "employees" read policy
     // already scoped to their store, so anything present locally is fair game to push -- the
