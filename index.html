@@ -2112,8 +2112,8 @@ function resolveStaffing(storeId, ds, dow, minuteOfDay){
   return {min:min, max:max};
 }
 /* An employee's regular working days (0=Mon…6=Sun): every day that isn't a recurring or mandatory
-   day off. Without any day off set, Monday–Friday. A holiday or an absence only reduces the target
-   when it falls on one of these days. */
+   day off. Without any day off set, Monday–Friday. An absence only reduces the target when it falls
+   on one of these days; a public holiday also counts on a weekday off (see employeeLostWorkDays). */
 function employeeWorkingDows(emp){
   var off=(emp.recurringDaysOff||[]).concat(emp.mandatoryDaysOff||[]);
   if(!off.length) return [0,1,2,3,4];
@@ -2125,21 +2125,33 @@ function employeeNormalDays(emp, weekKey){ return Math.min(employeeMaxWorkDays(e
 // Their working days this week that are lost: public holiday, whole-day absence, outside contract.
 // A congé is not a lost day: it only says which day they'd rather not work, the week's hours stay
 // the same and go to their other days (unlike vacances or maladie, which are paid days off).
+// Holidays are counted apart: they're credited pro rata to the contract (see employeeExpectedMinutes).
 function employeeLostWorkDays(emp, weekKey){
   var workDows=employeeWorkingDows(emp);
   var hourly=contractTypeInWeek(emp, weekKey)==="hourly";
-  return weekDates(weekKey).filter(function(d){
-    if(workDows.indexOf(dowFromDate(d))<0) return false;
-    var ds=dateStr(d);
-    if(!isEmployedOn(emp, ds)) return true;
-    if(!hourly && employeeObservesHoliday(emp, ds)) return true;
-    return (emp.absences||[]).some(function(ab){ return ab.type!=="dayoff" && !ab.startTime && ds>=ab.startDate && ds<=ab.endDate; });
-  }).length;
+  var lost={holidays:0, other:0};
+  weekDates(weekKey).forEach(function(d){
+    var dow=dowFromDate(d), ds=dateStr(d), working=workDows.indexOf(dow)>=0;
+    // A holiday is credited even on their day off (it's pro rata, like a full-timer's): any weekday,
+    // and a weekend day only if they normally work it (no credit for a holiday on a Sunday they never work).
+    if(!hourly && (working || dow<5) && isEmployedOn(emp, ds) && employeeObservesHoliday(emp, ds)){ lost.holidays++; return; }
+    if(!working) return;
+    if(!isEmployedOn(emp, ds)) lost.other++;
+    else if((emp.absences||[]).some(function(ab){ return ab.type!=="dayoff" && !ab.startTime && ds>=ab.startDate && ds<=ab.endDate; })) lost.other++;
+  });
+  return lost;
+}
+// Lost days in their own normal days. A holiday is worth a full-time day at their rate (weekly ÷ 5),
+// so for someone on fewer than 5 days it's a fraction of one of their days (80% → 4/5 of a day).
+function employeeLostNormalDays(emp, weekKey){
+  var lost=employeeLostWorkDays(emp, weekKey);
+  return lost.other + lost.holidays*employeeNormalDays(emp, weekKey)/5;
 }
 // How many days they may work this particular week: a lost day is a day not worked, not a reason to
 // spread the same hours over more, shorter days (100% with 2 holidays → 3 full days, not 4 short ones).
+// A part of a day left over by pro-rata holidays keeps its day (80% with 2 holidays → 3 days, not 2).
 function employeeWeekDayLimit(emp, weekKey){
-  return Math.max(0, employeeNormalDays(emp, weekKey)-employeeLostWorkDays(emp, weekKey));
+  return Math.max(0, employeeNormalDays(emp, weekKey)-Math.floor(employeeLostNormalDays(emp, weekKey)+1e-9));
 }
 function employeeTargetMinutes(emp, weekKey){
   var week=getWeek(weekKey);
@@ -2155,11 +2167,14 @@ function employeeExpectedMinutes(emp, weekKey){
   var fte=fteInWeek(emp, weekKey);
   var base=(emp.baselineWeeklyMinutes||0)*fte;
   // A normal day is the weekly hours ÷ the days they normally work (their max days, never more than
-  // the days they aren't off). Every one of their working days this week that's lost — a public
-  // holiday, a whole-day absence, outside their contract — takes one normal day off the target:
+  // the days they aren't off). Every one of their working days this week that's lost — a
+  // whole-day absence, outside their contract — takes one normal day off the target:
   // 100% over Mon–Sat with holidays on Friday and Saturday → 3 of 5 days → 41h × 3/5.
+  // A public holiday is credited pro rata to the contract: a full-time day at their rate (weekly ÷ 5),
+  // 80% of 41h with 2 holidays → 32.8h − 2 × 6.56h = 19.68h, not half their week; and a holiday on
+  // their day off still credits its 6.56h. Vacation is unaffected: whole days, counted as before.
   var normalDays=employeeNormalDays(emp, weekKey);
-  return base*Math.max(0, normalDays-employeeLostWorkDays(emp, weekKey))/normalDays;
+  return base*Math.max(0, normalDays-employeeLostNormalDays(emp, weekKey))/normalDays;
 }
 /* A week is "special" for an employee if a holiday, an absence, or a carried-over adjustment
    touches it — anything that can legitimately keep them from landing exactly on target. */
