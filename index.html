@@ -5321,13 +5321,15 @@ function attachEmployeeDrop(body, storeId, ds, axisStart, hours, weekKey){
       if(!segments.length) segments.push([openMin, closeMin]);
     } else {
       var existingCount=new Set(week.shifts.filter(function(s){return s.storeId===storeId && s.date===ds && s.employeeId!==empId;}).map(function(s){return s.employeeId;})).size;
-      var anchor=staggeredBreakStarts(existingCount+1)[existingCount];
-      var slot=[anchor, anchor+60];
+      // offset 0 is required: without it the stagger sequence yields NaN and no break is carved
+      var anchor=staggeredBreakStarts(existingCount+1, 0)[existingCount];
+      var breakLen=requiredBreakMinutes(closeMin-openMin);
+      var slot=[anchor, anchor+breakLen];
       var morningEnd=Math.max(openMin, Math.min(slot[0], closeMin));
       var afternoonStart=Math.min(closeMin, Math.max(slot[1], openMin));
-      if(morningEnd>openMin) segments.push([openMin, morningEnd]);
-      if(closeMin>afternoonStart) segments.push([afternoonStart, closeMin]);
-      if(!segments.length) segments.push([openMin, closeMin]);
+      if(breakLen>0 && morningEnd>openMin) segments.push([openMin, morningEnd]);
+      if(breakLen>0 && closeMin>afternoonStart) segments.push([afternoonStart, closeMin]);
+      if(!segments.length) segments.push([openMin, closeMin]); // short day: no break needed
     }
     segments.forEach(function(seg){
       week.shifts.push({id:uid(), storeId:storeId, employeeId:empId, date:ds, start:fromMin(seg[0]), end:fromMin(seg[1]), source:"manual", locked:false, note:""});
