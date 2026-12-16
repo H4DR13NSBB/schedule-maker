@@ -650,7 +650,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.05</span></footer>
+<footer class="app-version">Version <span id="app-version">1.06</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -880,6 +880,7 @@ function migrateState(raw){
     if(emp.phone==null) emp.phone="";
     if(emp.email==null) emp.email="";
     if(!Array.isArray(emp.yearCarryOvers)) emp.yearCarryOvers=[];
+    if(!Array.isArray(emp.balanceCancels)) emp.balanceCancels=[]; // « Annuler les heures »: {id, weekKey, date, minutes, note}
     syncCurrentContract(emp);
     if(emp.minGuaranteedMinutes==null) emp.minGuaranteedMinutes=0;
     (emp.fixedPattern||[]).forEach(function(fp){
@@ -1044,6 +1045,11 @@ function employeeBalanceTimeline(emp, extraKey){
       lastYear=y;
       if(yearCarryHasHours(emp, y)){ total=yearCarryHoursMinutes(emp, y); steps.push({wk:wk, report:y-1, diff:total}); }
     }
+    // « Annuler les heures »: the balance built up before this week is wiped (kept in the profile).
+    (emp.balanceCancels||[]).forEach(function(c){
+      if(c.weekKey!==wk) return;
+      steps.push({wk:wk, cancel:c, diff:-total}); total=0;
+    });
     before[wk]=total;
     if(!weekIsPlanned(wk) || !employeeHasBalanceInWeek(emp, wk)) return;
     var worked=employeeWorkedMinutesInWeek(emp, wk), target=employeeBaseTargetMinutes(emp, wk);
@@ -1062,8 +1068,9 @@ function employeeBalanceBefore(emp, weekKey, timeline){
 function employeeBalanceBreakdown(timeline, weekKey){
   var lines=[];
   timeline.steps.forEach(function(s){
-    if(s.wk>=weekKey && !(s.report!=null && s.wk===weekKey)) return;
+    if(s.wk>=weekKey && !((s.report!=null || s.cancel) && s.wk===weekKey)) return;
     if(s.report!=null){ lines.push("Report "+s.report+" (remplace le solde) : "+fmtH(s.diff)+"h"); return; }
+    if(s.cancel){ lines.push("Heures annulées le "+fmtHuman(parseDateStr(s.cancel.date))+" (remet le solde à 0) : "+s.cancel.note); return; }
     if(Math.abs(s.diff)<1) return;
     lines.push(s.wk.replace(/-W/," S")+" ("+fmtHuman(s.monday)+") : "+fmtH(s.worked)+"h / "+fmtH(s.target)+"h → "+fmtH(s.diff)+"h");
   });
@@ -4691,6 +4698,18 @@ function renderEmployeeProfile(empId){
     html+="<p class='hint'>S'ajoute à l'année suivante (p.ex. 2026 → 2027) : les vacances restantes au droit de l'année, les heures au solde d'heures (Données). "+
       "Le solde d'heures continue de lui-même d'une année à l'autre ; un report avec des heures le remplace par le montant saisi (heures en plus → cible réduite, heures en moins → cible augmentée)."+"</p>";
 
+    html+="<h3>Heures annulées</h3>";
+    var cancels=(emp.balanceCancels||[]).slice().sort(function(a,b){ return a.weekKey<b.weekKey?1:a.weekKey>b.weekKey?-1:0; });
+    if(cancels.length){
+      html+="<table><thead><tr><th>Le</th><th>Semaine</th><th>Solde annulé</th><th>Commentaire</th><th></th></tr></thead><tbody>";
+      cancels.forEach(function(c){
+        html+="<tr><td>"+fmtHuman(parseDateStr(c.date))+"</td><td>"+weekDisplay(c.weekKey)+"</td><td>"+(c.minutes>0?"+":"−")+fmtH(Math.abs(c.minutes))+"h</td>"+
+          "<td>"+escAttr(c.note)+"</td><td><button class='icon-btn' data-action='del-bc' data-id='"+c.id+"' title='Supprimer cette annulation (le solde revient)'>✕</button></td></tr>";
+      });
+      html+="</tbody></table>";
+    }
+    html+="<p class='hint'>Clic droit sur l'employé dans le planning → « Annuler les heures » remet son solde d'heures à 0 à partir de cette semaine.</p>";
+
     if(isTrueAdmin() && emp.worksFromHome){
       html+="<h3>Heures imputées</h3>";
       var hlMine=hourLogs.filter(function(h){ return h.employee_id===emp.id; }).slice().sort(function(a,b){ return a.log_date<b.log_date?1:-1; });
@@ -4841,6 +4860,14 @@ function renderEmployeeProfile(empId){
     });
     el.querySelectorAll("[data-action=del-yc]").forEach(function(btn){
       btn.addEventListener("click", function(){ emp.yearCarryOvers.splice(+btn.getAttribute("data-i"),1); saveState(); render(); renderSchedule(); renderData(); });
+    });
+    el.querySelectorAll("[data-action=del-bc]").forEach(function(btn){
+      btn.addEventListener("click", function(){
+        if(!confirm("Supprimer cette annulation ? Le solde d'heures annulé revient.")) return;
+        var id=btn.getAttribute("data-id");
+        emp.balanceCancels=(emp.balanceCancels||[]).filter(function(c){ return c.id!==id; });
+        saveState(); render(); renderSchedule(); renderData();
+      });
     });
     el.querySelectorAll("[data-action=toggle-hl-flag]").forEach(function(btn){
       btn.addEventListener("click", function(){
@@ -5080,18 +5107,49 @@ function setSidebarPref(empId, kind){ // kind: "pinned" | "hidden" | null (back 
   if(lastSidebarValidation) renderSidebar(lastSidebarValidation);
 }
 function closeEmpContextMenu(){ var m=document.getElementById("emp-ctx-menu"); if(m) m.remove(); }
+// Who may change an employee profile: admins and store admins (or anyone, offline).
+function canEditEmployees(){ return !ONLINE || isTrueAdmin() || isStoreAdmin(); }
+/* Wipes the hours balance built up before `weekKey` (it restarts at 0 from that week on). A comment
+   is required; the cancellation is kept in the employee's profile, where it can be undone. */
+function openCancelHoursModal(emp, weekKey, balance){
+  var root=document.getElementById("modal-root");
+  var amount=(balance>0?"+":"−")+fmtH(Math.abs(balance))+"h";
+  var html="<div class='modal-overlay'><div class='modal'><h3>Annuler les heures — "+escAttr(emp.name)+"</h3>";
+  html+="<p class='hint'>Le solde de "+amount+" ("+(balance>0?"d'avance":"à rattraper")+") avant la semaine "+weekDisplay(weekKey)+" est remis à 0. "+
+    "L'annulation est enregistrée dans le profil de l'employé, où elle peut être supprimée.</p>";
+  html+="<div class='field'><label>Commentaire (obligatoire)</label><textarea id='ch-note' rows='3' style='width:100%' placeholder='p.ex. heures payées en décembre'></textarea></div>";
+  html+="<div class='modal-actions'><div class='left'></div><div style='display:flex;gap:8px'><button class='btn' data-action='cancel'>Annuler</button><button class='btn btn-primary' data-action='save' disabled>Annuler les heures</button></div></div>";
+  html+="</div></div>";
+  root.innerHTML=html;
+  var note=document.getElementById("ch-note"), save=root.querySelector("[data-action=save]");
+  note.focus();
+  note.addEventListener("input", function(){ save.disabled=!note.value.trim(); });
+  root.querySelector("[data-action=cancel]").addEventListener("click", function(){ root.innerHTML=""; });
+  save.addEventListener("click", function(){
+    var text=note.value.trim(); if(!text) return;
+    emp.balanceCancels=emp.balanceCancels||[];
+    emp.balanceCancels.push({id:uid(), weekKey:weekKey, date:dateStr(new Date()), minutes:balance, note:text});
+    root.innerHTML=""; saveState(); renderSchedule(); renderData();
+  });
+}
 function openEmpContextMenu(empId, x, y){
   closeEmpContextMenu();
   var pinned=sidebarPrefs.pinned.indexOf(empId)>=0, hidden=sidebarPrefs.hidden.indexOf(empId)>=0;
   var items=[];
   items.push(pinned ? ["Désépingler", null] : ["📌 Épingler en haut", "pinned"]);
   items.push(hidden ? ["Afficher", null] : ["Masquer", "hidden"]);
+  // « Annuler les heures »: only for whoever may edit employee profiles, and only with a balance to wipe.
+  var emp=getEmployee(empId), wk=state.ui.currentWeekKey;
+  if(emp && canEditEmployees() && !isWeekFrozenFor(wk, null) && employeeHasBalanceInWeek(emp, wk)){
+    var bal=employeeBalanceBefore(emp, wk);
+    if(Math.abs(bal)>=1) items.push(["Annuler les heures ("+(bal>0?"+":"−")+fmtH(Math.abs(bal))+"h)", function(){ openCancelHoursModal(emp, wk, bal); }]);
+  }
   var menu=document.createElement("div");
   menu.id="emp-ctx-menu"; menu.className="emp-ctx-menu";
   items.forEach(function(it){
     var b=document.createElement("button");
     b.type="button"; b.className="menu-item"; b.textContent=it[0];
-    b.addEventListener("click", function(){ closeEmpContextMenu(); setSidebarPref(empId, it[1]); });
+    b.addEventListener("click", function(){ closeEmpContextMenu(); if(typeof it[1]==="function") it[1](); else setSidebarPref(empId, it[1]); });
     menu.appendChild(b);
   });
   document.body.appendChild(menu);
