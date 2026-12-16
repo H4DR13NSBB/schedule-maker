@@ -1023,24 +1023,36 @@ function yearCarryHoursMinutes(emp, year){
 function yearCarryVacationDays(emp, year){
   return yearCarryEntries(emp, year).reduce(function(s,c){ return s+(c.vacationDays||0); }, 0);
 }
-/* "Heures en réserve" of an employee who sets overtime aside: last year's report plus every planned
-   week of the year so far, up to and including `weekKey` (hours worked − target, carries left out). */
-function employeeReserveMinutes(emp, weekKey){
-  var year=weekMonth(weekKey).year;
-  var r=employeePeriodSummary(emp, year+"-01-01", dateStr(weekDates(weekKey)[6]));
-  return yearCarryHoursMinutes(emp, year) + (r.hasTarget ? r.worked-r.target : 0);
-}
-// The weeks behind that reserve, one line each (shown in its tooltip so the total can be checked).
-function employeeReserveBreakdown(emp, weekKey){
-  var year=weekMonth(weekKey).year, lines=[], carry=yearCarryHoursMinutes(emp, year);
-  if(carry) lines.push("Report "+(year-1)+" : "+fmtH(carry)+"h");
+/* "Heures en réserve" of an employee who sets overtime aside: a running balance of every planned
+   week (hours worked − target, whole Monday–Sunday weeks) up to and including `weekKey`. It runs on
+   from one year to the next: a hand-entered year report with hours ("Report de l'année passée",
+   e.g. 2026 → 2027) replaces the computed balance of the weeks before that year. */
+function employeeReserveData(emp, weekKey){
+  var year=weekMonth(weekKey).year, from=null;
+  (emp.yearCarryOvers||[]).forEach(function(c){
+    var y=+c.fromYear+1;
+    if(c.hoursMinutes && y<=year && (from==null || y>from)) from=y;
+  });
+  var out={fromYear:from, carry: from!=null ? yearCarryHoursMinutes(emp, from) : 0, weeks:[], total:0};
+  out.total=out.carry;
   Object.keys(state.weeks).sort().forEach(function(wk){
     if(wk>weekKey || !weekIsPlanned(wk)) return;
-    var dates=weekDates(wk), sat=dateStr(dates[5]);
-    if(sat<year+"-01-01") return;
-    var r=employeePeriodSummary(emp, dateStr(dates[0]), dateStr(dates[6]));
-    if(!r.hasTarget || Math.abs(r.worked-r.target)<1) return;
-    lines.push(wk.replace(/^\d+-W/,"S")+" ("+fmtHuman(dates[0])+") : "+fmtH(r.worked)+"h / "+fmtH(r.target)+"h → "+fmtH(r.worked-r.target)+"h");
+    if(from!=null && weekMonth(wk).year<from) return;
+    var dates=weekDates(wk), r=employeePeriodSummary(emp, dateStr(dates[0]), dateStr(dates[6]));
+    if(!r.hasTarget) return;
+    out.weeks.push({wk:wk, monday:dates[0], worked:r.worked, target:r.target, diff:r.worked-r.target});
+    out.total+=r.worked-r.target;
+  });
+  return out;
+}
+function employeeReserveMinutes(emp, weekKey){ return employeeReserveData(emp, weekKey).total; }
+// The weeks behind that reserve, one line each (shown in its tooltip so the total can be checked).
+function employeeReserveBreakdown(emp, weekKey){
+  var d=employeeReserveData(emp, weekKey), lines=[];
+  if(d.carry) lines.push("Report "+(d.fromYear-1)+" : "+fmtH(d.carry)+"h");
+  d.weeks.forEach(function(w){
+    if(Math.abs(w.diff)<1) return;
+    lines.push(w.wk.replace(/-W/," S")+" ("+fmtHuman(w.monday)+") : "+fmtH(w.worked)+"h / "+fmtH(w.target)+"h → "+fmtH(w.diff)+"h");
   });
   return lines;
 }
@@ -4576,7 +4588,7 @@ function renderEmployeeProfile(empId){
     });
     html+="<button class='btn btn-sm' data-action='add-yc'>+ Ajouter un report</button>";
     html+="<p class='hint'>S'ajoute à l'année suivante (p.ex. 2026 → 2027) : les vacances restantes au droit de l'année, les heures au solde d'heures (Données). "+
-      (emp.reserveOvertime ? "Heures sup. mises de côté : les heures reportées restent en réserve." : "Les heures sont aussi planifiées : réparties sur les premières semaines de l'année, 8h au plus par semaine (heures en plus → cible réduite, heures en moins → cible augmentée).")+"</p>";
+      (emp.reserveOvertime ? "Heures sup. mises de côté : la réserve continue d'elle-même d'une année à l'autre ; un report avec des heures la remplace par le montant saisi." : "Les heures sont aussi planifiées : réparties sur les premières semaines de l'année, 8h au plus par semaine (heures en plus → cible réduite, heures en moins → cible augmentée).")+"</p>";
 
     if(isTrueAdmin() && emp.worksFromHome){
       html+="<h3>Heures imputées</h3>";
@@ -5013,15 +5025,15 @@ function renderSidebar(validation){
     var emp=item.emp, h=item.h;
     var dotTitle = contractTypeInWeek(emp, state.ui.currentWeekKey)==="hourly" ? "Horaire — pas d'objectif contraignant" :
       (h.status==="ok" ? "Cible atteinte — complet" : (h.status==="over"?"Au-dessus de la cible":"En dessous de la cible — encore disponible"));
-    var reserve = emp.reserveOvertime ? employeeReserveMinutes(emp, state.ui.currentWeekKey) : 0;
+    var rd = emp.reserveOvertime ? employeeReserveData(emp, wk) : null;
+    var reserve = rd ? rd.total : 0;
     if(Math.abs(reserve)<1) reserve=0;
     // Target shown = this week's target minus the reserve built up *before* this week, so reaching
     // it means the reserve is back to zero (reserve = before + worked − target).
     var pt=fteInWeek(emp, wk)<1, before=0, targetHtml=fmtHoursDisplay(h.target, pt)+"h";
-    if(emp.reserveOvertime && h.target>0){
-      var mon=weekDates(wk)[0], yr=weekMonth(wk).year, prevDay=new Date(mon); prevDay.setDate(prevDay.getDate()-1);
-      var rb=employeePeriodSummary(emp, yr+"-01-01", dateStr(prevDay));
-      before=yearCarryHoursMinutes(emp, yr) + (rb.hasTarget ? rb.worked-rb.target : 0);
+    if(rd && h.target>0){
+      before=rd.total;
+      rd.weeks.forEach(function(w){ if(w.wk===wk) before-=w.diff; });
       if(Math.abs(before)>=1 && fmtHoursDisplay(h.target-before, pt)!==fmtHoursDisplay(h.target, pt))
         targetHtml="<span class='emp-target "+(before<0?"owed":"ahead")+"' title='"+escAttr("Objectif "+fmtHoursDisplay(h.target, pt)+"h "+(before<0?"+ ":"− ")+fmtHoursDisplay(Math.abs(before), pt)+"h "+(before<0?"à rattraper":"d'avance")+" (réserve avant cette semaine) — à atteindre pour remettre la réserve à zéro")+"'>"+fmtHoursDisplay(h.target-before, pt)+"h</span>";
     }
@@ -5031,7 +5043,7 @@ function renderSidebar(validation){
       (sidebarPrefs.pinned.indexOf(emp.id)>=0 ? "<span class='emp-pin' title='Épinglé'>📌</span>" : "")+
       "<span class='emp-hours'>"+fmtHoursDisplay(h.used, fteInWeek(emp, state.ui.currentWeekKey)<1)+"h/"+targetHtml+"</span>"+
       "<span class='status-dot "+h.status+"' title='"+escAttr(dotTitle)+"'></span></div>"+
-      (reserve ? "<div class='emp-reserve' title='"+escAttr("Heures sup. mises de côté : report de l'année passée + écarts des semaines planifiées de l'année, jusqu'à cette semaine incluse. Non reportées automatiquement — à rattraper à la main.\n\n"+employeeReserveBreakdown(emp, state.ui.currentWeekKey).join("\n")).replace(/'/g,"&#39;")+"'>Heures en réserve <span>"+fmtDelta(reserve).replace("</span>","h</span>")+"</span></div>" : "");
+      (reserve ? "<div class='emp-reserve' title='"+escAttr("Heures sup. mises de côté : solde cumulé des semaines planifiées (d'une année à l'autre), jusqu'à cette semaine incluse. Non reportées automatiquement sur la cible — à rattraper à la main.\n\n"+employeeReserveBreakdown(emp, state.ui.currentWeekKey).join("\n")).replace(/'/g,"&#39;")+"'>Heures en réserve <span>"+fmtDelta(reserve).replace("</span>","h</span>")+"</span></div>" : "");
   }
   // Hidden employees leave their section for the collapsed "Masqués" list at the bottom; pinned
   // ones move to the top of their section (still grouped by status, so the drag rules are unchanged).
