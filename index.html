@@ -231,6 +231,12 @@ details>summary:hover{color:var(--text) !important;}
 .emp-swatch{width:10px;height:10px;border-radius:3px;flex:none;box-shadow:inset 0 0 0 1px rgba(0,0,0,.12);}
 .emp-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .emp-hours{color:var(--muted);font-size:11px;white-space:nowrap;font-variant-numeric:tabular-nums;}
+.emp-pin{font-size:10px;opacity:.7;flex:none;}
+.sidebar-hidden{margin-top:12px;}
+.sidebar-hidden summary{cursor:pointer;font-size:11px;text-transform:uppercase;letter-spacing:.06em;font-weight:700;color:var(--muted);margin:2px 0 8px;list-style-position:inside;}
+.sidebar-hidden .emp-row{opacity:.6;}
+.emp-ctx-menu{position:fixed;z-index:200;min-width:170px;padding:6px;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow-lg);display:flex;flex-direction:column;gap:2px;animation:modal-in .12s ease-out;}
+.emp-target{font-weight:600;cursor:help;} .emp-target.owed{color:var(--warn);} .emp-target.ahead{color:var(--ok);}
 .status-dot{width:8px;height:8px;border-radius:50%;flex:none;}
 .status-dot.under{background:var(--ok);} /* green: still has room */
 .status-dot.ok{background:var(--warn);} /* orange: at/on target, full */
@@ -4944,7 +4950,49 @@ function employeeWeekAbsenceLabel(emp, weekKey){
   });
   return covered && workDays ? labels.join(" / ") : null;
 }
+/* Sidebar pins / hides: a personal view preference of this browser (not part of the shared schedule,
+   so it stays out of the undo history and the online database). */
+var SIDEBAR_PREFS_KEY=STORAGE_KEY+".sidebar";
+var sidebarPrefs=(function(){
+  var p=null; try{ p=JSON.parse(localStorage.getItem(SIDEBAR_PREFS_KEY)); }catch(e){}
+  p=p&&typeof p==="object"?p:{};
+  return {pinned:Array.isArray(p.pinned)?p.pinned:[], hidden:Array.isArray(p.hidden)?p.hidden:[], hiddenOpen:!!p.hiddenOpen};
+})();
+var lastSidebarValidation=null;
+function saveSidebarPrefs(){ try{ localStorage.setItem(SIDEBAR_PREFS_KEY, JSON.stringify(sidebarPrefs)); }catch(e){} }
+function setSidebarPref(empId, kind){ // kind: "pinned" | "hidden" | null (back to normal)
+  sidebarPrefs.pinned=sidebarPrefs.pinned.filter(function(id){ return id!==empId; });
+  sidebarPrefs.hidden=sidebarPrefs.hidden.filter(function(id){ return id!==empId; });
+  if(kind) sidebarPrefs[kind].push(empId);
+  saveSidebarPrefs();
+  if(lastSidebarValidation) renderSidebar(lastSidebarValidation);
+}
+function closeEmpContextMenu(){ var m=document.getElementById("emp-ctx-menu"); if(m) m.remove(); }
+function openEmpContextMenu(empId, x, y){
+  closeEmpContextMenu();
+  var pinned=sidebarPrefs.pinned.indexOf(empId)>=0, hidden=sidebarPrefs.hidden.indexOf(empId)>=0;
+  var items=[];
+  items.push(pinned ? ["Désépingler", null] : ["📌 Épingler en haut", "pinned"]);
+  items.push(hidden ? ["Afficher", null] : ["Masquer", "hidden"]);
+  var menu=document.createElement("div");
+  menu.id="emp-ctx-menu"; menu.className="emp-ctx-menu";
+  items.forEach(function(it){
+    var b=document.createElement("button");
+    b.type="button"; b.className="menu-item"; b.textContent=it[0];
+    b.addEventListener("click", function(){ closeEmpContextMenu(); setSidebarPref(empId, it[1]); });
+    menu.appendChild(b);
+  });
+  document.body.appendChild(menu);
+  var r=menu.getBoundingClientRect();
+  menu.style.left=Math.min(x, window.innerWidth-r.width-8)+"px";
+  menu.style.top=Math.min(y, window.innerHeight-r.height-8)+"px";
+}
+document.addEventListener("mousedown", function(e){ if(!e.target.closest || !e.target.closest("#emp-ctx-menu")) closeEmpContextMenu(); });
+document.addEventListener("keydown", function(e){ if(e.key==="Escape") closeEmpContextMenu(); });
+window.addEventListener("scroll", closeEmpContextMenu, true);
+window.addEventListener("blur", closeEmpContextMenu);
 function renderSidebar(validation){
+  lastSidebarValidation=validation;
   var el=document.getElementById("sidebar");
   if(!state.employees.length){ el.innerHTML="<p class='empty-note'>Aucun employé. Ajoutez-en dans Configuration.</p>"; return; }
   var available=[], full=[], absent=[];
@@ -4967,13 +5015,45 @@ function renderSidebar(validation){
       (h.status==="ok" ? "Cible atteinte — complet" : (h.status==="over"?"Au-dessus de la cible":"En dessous de la cible — encore disponible"));
     var reserve = emp.reserveOvertime ? employeeReserveMinutes(emp, state.ui.currentWeekKey) : 0;
     if(Math.abs(reserve)<1) reserve=0;
-    return "<div class='emp-row"+(draggable?" draggable":"")+(reserve?" has-reserve":"")+"'"+(draggable?" draggable='true' data-emp='"+emp.id+"'":"")+">"+
+    // Target shown = this week's target minus the reserve built up *before* this week, so reaching
+    // it means the reserve is back to zero (reserve = before + worked − target).
+    var pt=fteInWeek(emp, wk)<1, before=0, targetHtml=fmtHoursDisplay(h.target, pt)+"h";
+    if(emp.reserveOvertime && h.target>0){
+      var mon=weekDates(wk)[0], yr=weekMonth(wk).year, prevDay=new Date(mon); prevDay.setDate(prevDay.getDate()-1);
+      var rb=employeePeriodSummary(emp, yr+"-01-01", dateStr(prevDay));
+      before=yearCarryHoursMinutes(emp, yr) + (rb.hasTarget ? rb.worked-rb.target : 0);
+      if(Math.abs(before)>=1 && fmtHoursDisplay(h.target-before, pt)!==fmtHoursDisplay(h.target, pt))
+        targetHtml="<span class='emp-target "+(before<0?"owed":"ahead")+"' title='"+escAttr("Objectif "+fmtHoursDisplay(h.target, pt)+"h "+(before<0?"+ ":"− ")+fmtHoursDisplay(Math.abs(before), pt)+"h "+(before<0?"à rattraper":"d'avance")+" (réserve avant cette semaine) — à atteindre pour remettre la réserve à zéro")+"'>"+fmtHoursDisplay(h.target-before, pt)+"h</span>";
+    }
+    return "<div class='emp-row"+(draggable?" draggable":"")+(reserve?" has-reserve":"")+"' data-emp='"+emp.id+"'"+(draggable?" draggable='true'":"")+">"+
       "<span class='emp-swatch' style='background:"+emp.color+"'></span>"+
       "<span class='emp-name' title='"+escAttr(emp.name)+"'>"+escAttr(emp.name||emp.initials)+"</span>"+
-      "<span class='emp-hours'>"+fmtHoursDisplay(h.used, fteInWeek(emp, state.ui.currentWeekKey)<1)+"h/"+fmtHoursDisplay(h.target, fteInWeek(emp, state.ui.currentWeekKey)<1)+"h</span>"+
+      (sidebarPrefs.pinned.indexOf(emp.id)>=0 ? "<span class='emp-pin' title='Épinglé'>📌</span>" : "")+
+      "<span class='emp-hours'>"+fmtHoursDisplay(h.used, fteInWeek(emp, state.ui.currentWeekKey)<1)+"h/"+targetHtml+"</span>"+
       "<span class='status-dot "+h.status+"' title='"+escAttr(dotTitle)+"'></span></div>"+
       (reserve ? "<div class='emp-reserve' title='"+escAttr("Heures sup. mises de côté : report de l'année passée + écarts des semaines planifiées de l'année, jusqu'à cette semaine incluse. Non reportées automatiquement — à rattraper à la main.\n\n"+employeeReserveBreakdown(emp, state.ui.currentWeekKey).join("\n")).replace(/'/g,"&#39;")+"'>Heures en réserve <span>"+fmtDelta(reserve).replace("</span>","h</span>")+"</span></div>" : "");
   }
+  // Hidden employees leave their section for the collapsed "Masqués" list at the bottom; pinned
+  // ones move to the top of their section (still grouped by status, so the drag rules are unchanged).
+  function isHidden(it){ return sidebarPrefs.hidden.indexOf(it.emp.id)>=0; }
+  function pinFirst(list){
+    var pinned=list.filter(function(it){ return sidebarPrefs.pinned.indexOf(it.emp.id)>=0; });
+    pinned.sort(function(a,b){ return sidebarPrefs.pinned.indexOf(a.emp.id)-sidebarPrefs.pinned.indexOf(b.emp.id); });
+    return pinned.concat(list.filter(function(it){ return pinned.indexOf(it)<0; }));
+  }
+  function absentRowHtml(it){
+    return "<div class='emp-row' data-emp='"+it.emp.id+"' style='opacity:.7'><span class='emp-swatch' style='background:"+it.emp.color+"'></span>"+
+      "<span class='emp-name' title='"+escAttr(it.emp.name)+"'>"+escAttr(it.emp.name||it.emp.initials)+"</span>"+
+      (sidebarPrefs.pinned.indexOf(it.emp.id)>=0 ? "<span class='emp-pin' title='Épinglé'>📌</span>" : "")+
+      "<span class='emp-hours'>"+escAttr(it.label)+"</span></div>";
+  }
+  var hiddenHtml=[];
+  available.filter(isHidden).forEach(function(it){ hiddenHtml.push(rowHtml(it,true)); });
+  full.filter(isHidden).forEach(function(it){ hiddenHtml.push(rowHtml(it,false)); });
+  absent.filter(isHidden).forEach(function(it){ hiddenHtml.push(absentRowHtml(it)); });
+  available=pinFirst(available.filter(function(it){ return !isHidden(it); }));
+  full=pinFirst(full.filter(function(it){ return !isHidden(it); }));
+  absent=pinFirst(absent.filter(function(it){ return !isHidden(it); }));
   var html="<h3>Disponibles — glisser sur la grille</h3>";
   html += available.length ? available.map(function(it){return rowHtml(it,true);}).join("") : "<p class='empty-note'>Personne de disponible.</p>";
   if(full.length){
@@ -4982,13 +5062,20 @@ function renderSidebar(validation){
   }
   if(absent.length){
     html += "<h3 style='margin-top:12px'>Indisponibles ("+absent.length+")</h3>";
-    html += absent.map(function(it){
-      return "<div class='emp-row' style='opacity:.7'><span class='emp-swatch' style='background:"+it.emp.color+"'></span>"+
-        "<span class='emp-name' title='"+escAttr(it.emp.name)+"'>"+escAttr(it.emp.name||it.emp.initials)+"</span>"+
-        "<span class='emp-hours'>"+escAttr(it.label)+"</span></div>";
-    }).join("");
+    html += absent.map(absentRowHtml).join("");
+  }
+  if(hiddenHtml.length){
+    html += "<details class='sidebar-hidden'"+(sidebarPrefs.hiddenOpen?" open":"")+"><summary>Masqués ("+hiddenHtml.length+")</summary>"+hiddenHtml.join("")+"</details>";
   }
   el.innerHTML=html;
+  var hiddenBox=el.querySelector(".sidebar-hidden");
+  if(hiddenBox) hiddenBox.addEventListener("toggle", function(){ sidebarPrefs.hiddenOpen=hiddenBox.open; saveSidebarPrefs(); });
+  el.querySelectorAll(".emp-row[data-emp]").forEach(function(row){
+    row.addEventListener("contextmenu", function(e){
+      e.preventDefault();
+      openEmpContextMenu(row.getAttribute("data-emp"), e.clientX, e.clientY);
+    });
+  });
   el.querySelectorAll(".emp-row.draggable").forEach(function(row){
     row.addEventListener("dragstart", function(e){
       draggedEmployeeId=row.getAttribute("data-emp");
