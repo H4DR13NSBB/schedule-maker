@@ -653,7 +653,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.03</span></footer>
+<footer class="app-version">Version <span id="app-version">1.04</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -3983,9 +3983,21 @@ function renderHolidaysCard(){
     invalidateFixedSync(); saveState(); renderHolidaysCard(); renderSchedule();
   });
 }
-function openStoreProfile(id){ state.ui.setupDetail={type:"store", id:id}; saveState(); renderSetup(); }
-function openEmployeeProfile(id){ state.ui.setupDetail={type:"employee", id:id}; saveState(); renderSetup(); }
-function closeSetupDetail(){ state.ui.setupDetail=null; saveState(); renderAll(); }
+// Scroll memory: the Configuration overview keeps its scroll position across a profile visit
+// ("Retour" brings you back where you were); a profile always opens at the top.
+var setupOverviewScrollY=0;
+function openSetupDetail(detail){
+  if(!state.ui.setupDetail) setupOverviewScrollY=window.scrollY||window.pageYOffset||0;
+  state.ui.setupDetail=detail; saveState(); renderSetup();
+  window.scrollTo(0,0);
+}
+function openStoreProfile(id){ openSetupDetail({type:"store", id:id}); }
+function openEmployeeProfile(id){ openSetupDetail({type:"employee", id:id}); }
+function closeSetupDetail(){
+  var wasOpen=!!state.ui.setupDetail;
+  state.ui.setupDetail=null; saveState(); renderAll();
+  if(wasOpen) window.scrollTo(0, setupOverviewScrollY);
+}
 /* Configuration sidebar: every store and employee, one click from their profile. Starts collapsed
    on smaller screens so the wide tables (staffing rules, employees) keep the full width. */
 var setupNavCollapsed = window.innerWidth<1600;
@@ -4027,7 +4039,6 @@ function renderSetupNav(){
       if(type==="overview") closeSetupDetail();
       else if(type==="store") openStoreProfile(id);
       else openEmployeeProfile(id);
-      window.scrollTo(0,0);
     });
   });
 }
@@ -7101,7 +7112,11 @@ function startApp(){
     e.preventDefault();
     if(isRedo) redoLastChange(); else undoLastChange();
   });
-  document.querySelectorAll(".tab-btn").forEach(function(b){ b.addEventListener("click", function(){ switchTab(b.getAttribute("data-tab")); }); });
+  document.querySelectorAll(".tab-btn").forEach(function(b){ b.addEventListener("click", function(){
+    var tab=b.getAttribute("data-tab");
+    switchTab(tab);
+    if(tab==="setup" && state.ui.setupDetail) window.scrollTo(0,0); // a profile always opens at the top
+  }); });
   switchTab("schedule");
 
   document.getElementById("btn-prev-week").addEventListener("click", function(){ state.ui.currentWeekKey=shiftWeekKey(state.ui.currentWeekKey,-1); saveState(); renderSchedule(); });
