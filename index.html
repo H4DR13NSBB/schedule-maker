@@ -588,7 +588,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
           <button class="btn btn-sm" id="btn-generate" title="Remplit les manques de la semaine en gardant les créneaux déjà placés (y compris vos ajustements). Pour repartir de zéro : « Effacer proposition » puis générer.">Générer / compléter</button>
           <button class="btn btn-sm" id="btn-generate-month" title="Génère / complète la semaine affichée et les suivantes jusqu'à la fin du mois, en attribuant d'abord un samedi libre à chaque employé. Les semaines passées ne sont pas modifiées.">Générer le mois</button>
           <button class="btn btn-sm" id="btn-sync-fixed">Actualiser horaires fixes</button>
-          <button class="btn btn-sm" id="btn-spread-breaks" title="Échelonne les pauses de midi de la semaine entre 12:00 et 14:30 (12:00, 12:30, 13:00…) dans ce magasin, dans l'ordre d'arrivée. Les créneaux verrouillés et les horaires fixes ne bougent pas.">Répartir les pauses</button>
+          <button class="btn btn-sm" id="btn-spread-breaks" title="Échelonne les pauses de midi de la semaine entre 12:00 et 14:30 (12:00, 12:30, 13:00…) dans ce magasin, dans l'ordre d'arrivée. Les horaires fixes sont inclus quand leurs heures de pause sont laissées vides ; les créneaux verrouillés et les pauses fixes remplies ne bougent pas.">Répartir les pauses</button>
           <button class="btn btn-sm" id="btn-generate-year" style="border-style:dashed" title="Génère / complète toutes les semaines de l'année affichée, y compris les semaines passées.">Générer l'année</button>
         </div>
       </div>
@@ -863,6 +863,7 @@ function migrateState(raw){
     });
     delete store.preOpenBufferMinutes;
   });
+  var clearedDefaultBreaks=false;
   s.employees.forEach(function(emp){
     emp.preferredDaysOff = emp.preferredDaysOff || [];
     emp.mandatoryDaysOff = emp.mandatoryDaysOff || [];
@@ -885,6 +886,17 @@ function migrateState(raw){
     (emp.fixedPattern||[]).forEach(function(fp){
       if(fp.breakStart===undefined) fp.breakStart=null;
       if(fp.breakEnd===undefined) fp.breakEnd=null;
+      // hasBreak: the day has a lunch break. With its times filled in it's fixed; left empty it
+      // floats, and « Répartir les pauses » places it in the cascade like anyone else's.
+      if(fp.hasBreak===undefined) fp.hasBreak=!!fp.breakStart;
+      // One-time: breaks set before they could float (anything within 12:00–14:30) are cleared so
+      // they're spread like the others. Patterns created since carry the marker already.
+      if(!fp.lunchBreakCleared){
+        fp.lunchBreakCleared=true;
+        if(fp.breakStart && fp.breakEnd && toMin(fp.breakStart)>=720 && toMin(fp.breakEnd)<=870){
+          fp.hasBreak=true; fp.breakStart=null; fp.breakEnd=null; clearedDefaultBreaks=true;
+        }
+      }
     });
     if(emp.saturdayCompensationDay!=null){
       (emp.saturdayCompensationMandatory ? emp.mandatoryDaysOff : emp.preferredDaysOff).push(emp.saturdayCompensationDay);
@@ -916,6 +928,10 @@ function migrateState(raw){
     });
   }
   s.weeks = s.weeks||{}; s.settings = s.settings || {minShiftMinutes:240,maxShiftMinutes:540};
+  if(clearedDefaultBreaks){ // rebuild the fixed days of this week and later ones with the cleared breaks; past weeks stay as they were
+    var thisWeek=weekKeyOf(new Date());
+    Object.keys(s.weeks).forEach(function(wk){ if(wk>=thisWeek) s.weeks[wk].fixedSynced=false; });
+  }
   delete s.settings.carryFromJan1; // replaced by the per-employee "Report de l'année passée"
   if(s.settings.minShiftMinutes===120) s.settings.minShiftMinutes=240; // bump the old 2h default up to the new 4h floor (never user-editable before now)
   s.ui = s.ui || {currentWeekKey: weekKeyOf(new Date()), currentStoreId:null};
@@ -2360,6 +2376,7 @@ function materializeFixedPatterns(weekKey){
   var lockedShifts=week.shifts.filter(function(s){ return lockedIds.indexOf(s.storeId)>=0; });
   week.shifts = week.shifts.filter(function(s){ return s.source!=="fixed" && lockedIds.indexOf(s.storeId)<0; });
   var dates=weekDates(weekKey);
+  var floating={}; // store|date where a fixed day got a floating break
   state.employees.forEach(function(emp){
     (emp.fixedPattern||[]).forEach(function(fp){
       dates.forEach(function(d){
@@ -2372,7 +2389,17 @@ function materializeFixedPatterns(weekKey){
         if(already) return;
         var hasBreak = fp.breakStart && fp.breakEnd
           && toMin(fp.breakStart)>toMin(fp.startTime) && toMin(fp.breakEnd)<toMin(fp.endTime) && toMin(fp.breakEnd)>toMin(fp.breakStart);
-        if(hasBreak){
+        var from=toMin(fp.startTime), to=toMin(fp.endTime);
+        if(!hasBreak && fp.hasBreak && to-from>=150){
+          // Break wanted but its times left empty: 1h if the day is still over 6h of work with it,
+          // else 30min; put at 12:00 for now (at least 1h of work each side), then spread below.
+          var len = (to-from-60>360) ? 60 : 30;
+          var st=Math.max(from+60, Math.min(720, to-60-len));
+          if(st<from+60 || st+len>to-60) st=from+Math.floor((to-from-len)/60)*30;
+          week.shifts.push({id:uid(), storeId:fp.storeId, employeeId:emp.id, date:ds, start:fp.startTime, end:fromMin(st), source:"fixed", floatBreak:true, locked:false, note:""});
+          week.shifts.push({id:uid(), storeId:fp.storeId, employeeId:emp.id, date:ds, start:fromMin(st+len), end:fp.endTime, source:"fixed", floatBreak:true, locked:false, note:""});
+          floating[fp.storeId+"|"+ds]=true;
+        } else if(hasBreak){
           week.shifts.push({id:uid(), storeId:fp.storeId, employeeId:emp.id, date:ds, start:fp.startTime, end:fp.breakStart, source:"fixed", locked:false, note:""});
           week.shifts.push({id:uid(), storeId:fp.storeId, employeeId:emp.id, date:ds, start:fp.breakEnd, end:fp.endTime, source:"fixed", locked:false, note:""});
         } else {
@@ -2382,6 +2409,10 @@ function materializeFixedPatterns(weekKey){
     });
   });
   if(lockedIds.length) week.shifts = week.shifts.filter(function(s){ return lockedIds.indexOf(s.storeId)<0; }).concat(lockedShifts);
+  // Floating fixed breaks take free slots of the cascade; nobody else's break moves here.
+  Object.keys(floating).forEach(function(k){
+    var p=k.split("|"); if(lockedIds.indexOf(p[0])<0) rebalanceBreaks(weekKey, p[0], p[1], true);
+  });
   week.fixedSynced=true;
   saveState();
 }
@@ -2711,6 +2742,7 @@ function mergeShifts(week){
       } else {
         if(cur) merged.push(cur);
         cur={id:s.id, storeId:s.storeId, employeeId:s.employeeId, date:s.date, start:s.start, end:s.end, source:s.source, locked:s.locked, note:s.note};
+        if(s.floatBreak) cur.floatBreak=true;
       }
     });
     if(cur) merged.push(cur);
@@ -3342,10 +3374,12 @@ function placeBreak(p, preferred, slots){
 /* Re-spreads the lunch breaks of one store/day after people are dropped on it, removed from it or
    moved to it, or on the « Répartir les pauses » button: everyone there whose day is one morning +
    one afternoon piece around lunch (break of 30min–1h, nothing at another store that day) gets a
-   staggered break. Locked shifts and fixed recurring patterns never move, but their break still
-   holds its place in the cascade so nobody else is put on the same slot. Days where the store
-   itself closes for lunch are left alone. */
-function rebalanceBreaks(weekKey, storeId, ds){
+   staggered break. Locked shifts and fixed recurring patterns whose break times are filled in never
+   move, but their break still holds its place in the cascade so nobody else is put on the same
+   slot; a fixed day whose break cells were left empty moves like any other. With onlyFloating,
+   only those floating fixed breaks move (used when the fixed days are rebuilt). Days where the
+   store itself closes for lunch are left alone. */
+function rebalanceBreaks(weekKey, storeId, ds, onlyFloating){
   if(storeLunchClosure(getStore(storeId), ds)) return;
   var week=getWeek(weekKey);
   var byEmp={};
@@ -3358,7 +3392,7 @@ function rebalanceBreaks(weekKey, storeId, ds){
     if(gap<30 || gap>60) return;
     var from=toMin(list[0].start), to=toMin(list[1].end);
     if(!(from<BREAK_WINDOW_END && to>BREAK_WINDOW_START)) return;
-    var pinned=list.some(function(x){ return x.locked || x.source==="fixed"; });
+    var pinned=list.some(function(x){ return x.locked || (x.source==="fixed" && !x.floatBreak) || (onlyFloating && !x.floatBreak); });
     ppl.push({a:list[0], b:list[1], gap:gap, from:from, to:to, pinned:pinned});
   });
   ppl.sort(function(x,y){ return x.from-y.from || (x.a.employeeId<y.a.employeeId?-1:1); });
@@ -3399,7 +3433,7 @@ function cascadeBreaks(weekKey){
   var groups={};
   Object.keys(byEmpDay).forEach(function(k){
     var list=byEmpDay[k].sort(function(a,b){ return toMin(a.start)-toMin(b.start); });
-    if(list.length!==2 || list.some(function(x){ return x.source!=="auto" || x.locked; }) || list[0].storeId!==list[1].storeId) return;
+    if(list.length!==2 || list.some(function(x){ return !(x.source==="auto" || (x.source==="fixed" && x.floatBreak)) || x.locked; }) || list[0].storeId!==list[1].storeId) return;
     var gap=toMin(list[1].start)-toMin(list[0].end);
     if(gap<30 || gap>60) return;
     if(storeLunchClosure(getStore(list[0].storeId), list[0].date)) return;
@@ -4462,7 +4496,7 @@ function renderEmployeeProfileReadOnly(empId, mgrStores){
     var fp=(emp.fixedPattern||[]).filter(function(f){ return mgrStores.indexOf(f.storeId)>=0; });
     if(fp.length){
       html+="<table><thead><tr><th>Jour</th><th>Début</th><th>Fin</th><th>Pause</th></tr></thead><tbody>";
-      fp.forEach(function(f){ html+="<tr><td>"+DOW_LABELS[f.dow]+"</td><td>"+f.startTime+"</td><td>"+f.endTime+"</td><td>"+(f.breakStart?f.breakStart+"–"+f.breakEnd:"—")+"</td></tr>"; });
+      fp.forEach(function(f){ html+="<tr><td>"+DOW_LABELS[f.dow]+"</td><td>"+f.startTime+"</td><td>"+f.endTime+"</td><td>"+(f.breakStart&&f.breakEnd?f.breakStart+"–"+f.breakEnd:(f.hasBreak?"répartie":"—"))+"</td></tr>"; });
       html+="</tbody></table>";
     } else html+="<p class='hint'>Aucun horaire fixe dans ce magasin.</p>";
     html+="<h3>Absences (vacances, congé, indisponibilité, maladie)</h3>";
@@ -4598,10 +4632,11 @@ function renderEmployeeProfile(empId){
       html+="<select data-f='dow' style='flex:none;width:90px'>"+DOW_LABELS.map(function(d,idx){return "<option value='"+idx+"' "+(fp.dow===idx?"selected":"")+">"+d+"</option>";}).join("")+"</select>";
       html+="<input type='time' data-f='startTime' value='"+fp.startTime+"' style='flex:none;width:100px'>";
       html+="<input type='time' data-f='endTime' value='"+fp.endTime+"' style='flex:none;width:100px'>";
-      html+="<label style='display:flex;align-items:center;gap:4px;font-size:13px;white-space:nowrap;flex:none'><input type='checkbox' data-action='toggle-break' "+(fp.breakStart?"checked":"")+"> Pause</label>";
-      if(fp.breakStart){
-        html+="<input type='time' data-f='breakStart' value='"+fp.breakStart+"' style='flex:none;width:90px'>";
-        html+="<input type='time' data-f='breakEnd' value='"+(fp.breakEnd||"")+"' style='flex:none;width:90px'>";
+      html+="<label style='display:flex;align-items:center;gap:4px;font-size:13px;white-space:nowrap;flex:none' title='Heures de pause vides : la pause est placée par « Répartir les pauses ». Remplies : la pause reste fixe.'><input type='checkbox' data-action='toggle-break' "+(fp.hasBreak?"checked":"")+"> Pause</label>";
+      if(fp.hasBreak){
+        var brTitle="Laisser vide pour que « Répartir les pauses » place la pause ; remplir pour une pause fixe";
+        html+="<input type='time' data-f='breakStart' value='"+(fp.breakStart||"")+"' title='"+brTitle+"' style='flex:none;width:90px'>";
+        html+="<input type='time' data-f='breakEnd' value='"+(fp.breakEnd||"")+"' title='"+brTitle+"' style='flex:none;width:90px'>";
       }
       html+="<button class='icon-btn' data-action='del-fp' data-i='"+i+"' style='flex:none'>✕</button></div>";
     });
@@ -4828,7 +4863,7 @@ function renderEmployeeProfile(empId){
       rowEl.querySelectorAll("[data-f]").forEach(function(inp){
         inp.addEventListener("change", function(e){
           var f=inp.getAttribute("data-f");
-          emp.fixedPattern[i][f] = (f==="dow") ? +e.target.value : e.target.value;
+          emp.fixedPattern[i][f] = (f==="dow") ? +e.target.value : ((f==="breakStart"||f==="breakEnd") ? (e.target.value||null) : e.target.value);
           invalidateFixedSync(); saveState();
           // no re-render here: rebuilding this row's DOM (even deferred) creates a fresh, unfocused input,
           // which cuts off a multi-segment time/date control after its first segment. The native input
@@ -4843,14 +4878,13 @@ function renderEmployeeProfile(empId){
       cb.addEventListener("change", function(){
         var i=+cb.closest("[data-fp]").getAttribute("data-fp");
         var fp=emp.fixedPattern[i];
-        if(cb.checked){ fp.breakStart="12:00"; fp.breakEnd="13:00"; }
-        else { fp.breakStart=null; fp.breakEnd=null; }
+        fp.hasBreak=cb.checked; fp.breakStart=null; fp.breakEnd=null; // empty = placed by « Répartir les pauses »
         invalidateFixedSync(); saveState(); render();
       });
     });
     el.querySelector("[data-action=add-fp]").addEventListener("click", function(){
       emp.fixedPattern=emp.fixedPattern||[];
-      emp.fixedPattern.push({storeId: state.stores[0]?state.stores[0].id:null, dow:0, startTime:"10:00", endTime:"14:00", breakStart:null, breakEnd:null});
+      emp.fixedPattern.push({storeId: state.stores[0]?state.stores[0].id:null, dow:0, startTime:"10:00", endTime:"14:00", hasBreak:false, breakStart:null, breakEnd:null, lunchBreakCleared:true});
       invalidateFixedSync(); saveState(); render();
     });
     el.querySelectorAll("[data-ab]").forEach(function(rowEl){
