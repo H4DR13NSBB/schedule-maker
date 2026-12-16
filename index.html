@@ -588,6 +588,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
           <button class="btn btn-sm" id="btn-generate" title="Remplit les manques de la semaine en gardant les créneaux déjà placés (y compris vos ajustements). Pour repartir de zéro : « Effacer proposition » puis générer.">Générer / compléter</button>
           <button class="btn btn-sm" id="btn-generate-month" title="Génère / complète la semaine affichée et les suivantes jusqu'à la fin du mois, en attribuant d'abord un samedi libre à chaque employé. Les semaines passées ne sont pas modifiées.">Générer le mois</button>
           <button class="btn btn-sm" id="btn-sync-fixed">Actualiser horaires fixes</button>
+          <button class="btn btn-sm" id="btn-spread-breaks" title="Échelonne les pauses de midi de la semaine entre 12:00 et 14:30 (12:00, 12:30, 13:00…) dans ce magasin, dans l'ordre d'arrivée. Les créneaux verrouillés et les horaires fixes ne bougent pas.">Répartir les pauses</button>
           <button class="btn btn-sm" id="btn-generate-year" style="border-style:dashed" title="Génère / complète toutes les semaines de l'année affichée, y compris les semaines passées.">Générer l'année</button>
         </div>
       </div>
@@ -3347,9 +3348,11 @@ function placeBreak(p, preferred, slots){
   return false;
 }
 /* Re-spreads the lunch breaks of one store/day after people are dropped on it, removed from it or
-   moved to it: everyone there whose day is one morning + one afternoon piece around lunch (break of
-   30min–1h, not locked, not a fixed recurring pattern, nothing at another store that day) gets an
-   evenly spread break. Days where the store itself closes for lunch are left alone. */
+   moved to it, or on the « Répartir les pauses » button: everyone there whose day is one morning +
+   one afternoon piece around lunch (break of 30min–1h, nothing at another store that day) gets a
+   staggered break. Locked shifts and fixed recurring patterns never move, but their break still
+   holds its place in the cascade so nobody else is put on the same slot. Days where the store
+   itself closes for lunch are left alone. */
 function rebalanceBreaks(weekKey, storeId, ds){
   if(storeLunchClosure(getStore(storeId), ds)) return;
   var week=getWeek(weekKey);
@@ -3359,15 +3362,27 @@ function rebalanceBreaks(weekKey, storeId, ds){
   Object.keys(byEmp).forEach(function(empId){
     var list=byEmp[empId].sort(function(a,b){ return toMin(a.start)-toMin(b.start); });
     if(list.length!==2 || list[0].storeId!==storeId || list[1].storeId!==storeId) return;
-    if(list.some(function(x){ return x.locked || x.source==="fixed"; })) return;
     var gap=toMin(list[1].start)-toMin(list[0].end);
     if(gap<30 || gap>60) return;
     var from=toMin(list[0].start), to=toMin(list[1].end);
     if(!(from<BREAK_WINDOW_END && to>BREAK_WINDOW_START)) return;
-    ppl.push({a:list[0], b:list[1], gap:gap, from:from, to:to});
+    var pinned=list.some(function(x){ return x.locked || x.source==="fixed"; });
+    ppl.push({a:list[0], b:list[1], gap:gap, from:from, to:to, pinned:pinned});
   });
   ppl.sort(function(x,y){ return x.from-y.from || (x.a.employeeId<y.a.employeeId?-1:1); });
-  ppl.forEach(function(p,i){ var sp=spreadBreakStart(i, ppl.length, p.gap); placeBreak(p, sp.preferred, sp.slots); });
+  // The cascade for everyone breaking that day, minus the slots locked/fixed breaks already hold;
+  // what's left goes, in order, to the people who can move.
+  var seq=ppl.map(function(p,i){ return spreadBreakStart(i, ppl.length, 60).preferred; });
+  ppl.forEach(function(p){
+    if(!p.pinned) return;
+    var k=seq.indexOf(toMin(p.a.end)); if(k>=0) seq.splice(k,1); else seq.pop();
+  });
+  var movable=ppl.filter(function(p){ return !p.pinned; });
+  movable.forEach(function(p,i){
+    var sp=spreadBreakStart(0, 1, p.gap);
+    var preferred=Math.min(seq[i], sp.slots[sp.slots.length-1]); // a 30min break can go later than a 1h one
+    placeBreak(p, preferred, sp.slots);
+  });
 }
 /* Final lunch-break cascade, per store and day, among generated days split by one break around
    lunch: ordered by who starts earliest, 2 people break at 12:00 and 13:00; 3 or more rotate
@@ -7045,6 +7060,12 @@ function startApp(){
   document.getElementById("btn-next-week").addEventListener("click", function(){ state.ui.currentWeekKey=shiftWeekKey(state.ui.currentWeekKey,1); saveState(); renderSchedule(); });
   document.getElementById("btn-today").addEventListener("click", function(){ state.ui.currentWeekKey=weekKeyOf(new Date()); saveState(); renderSchedule(); });
 
+  document.getElementById("btn-spread-breaks").addEventListener("click", function(){
+    var wk=state.ui.currentWeekKey, storeId=state.ui.currentStoreId;
+    if(isWeekStoreFrozen(wk, storeId)){ alert(FROZEN_MSG); return; }
+    weekDates(wk).map(dateStr).forEach(function(ds){ rebalanceBreaks(wk, storeId, ds); });
+    saveState(); renderSchedule();
+  });
   document.getElementById("btn-sync-fixed").addEventListener("click", function(){
     if(isWeekStoreFrozen(state.ui.currentWeekKey, state.ui.currentStoreId)){ alert(FROZEN_MSG); return; }
     var week=getWeek(state.ui.currentWeekKey);
