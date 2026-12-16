@@ -222,12 +222,13 @@ details>summary:hover{color:var(--text) !important;}
 .emp-row.draggable:hover{background:var(--accent-soft);}
 .emp-row.draggable:active{cursor:grabbing;}
 .emp-row:last-child{border-bottom:none;}
-.emp-row.has-reserve{border-bottom:none;padding-bottom:1px;}
-.emp-reserve{display:flex;justify-content:space-between;gap:6px;padding:0 20px 5px 21px;font-size:11px;color:var(--muted);opacity:.85;border-bottom:1px solid var(--border);cursor:help;}
-.emp-reserve:last-child{border-bottom:none;}
-.emp-reserve span{font-variant-numeric:tabular-nums;font-weight:500;font-size:10.5px;}
-.emp-reserve .delta-neg{color:color-mix(in srgb, var(--danger) 60%, var(--panel));}
-.emp-reserve .delta-pos{color:color-mix(in srgb, var(--ok) 60%, var(--panel));}
+.emp-row.has-balance-line{border-bottom:none;padding-bottom:1px;}
+.emp-balance-line{padding:0 4px 5px 21px;font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums;border-bottom:1px solid var(--border);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.emp-balance-line:last-child{border-bottom:none;}
+.emp-balance{flex:none;font-size:10.5px;font-weight:600;font-variant-numeric:tabular-nums;padding:0 5px;border-radius:8px;cursor:help;line-height:16px;}
+.emp-balance.ahead{color:var(--ok);background:color-mix(in srgb, var(--ok) 12%, transparent);}
+.emp-balance.owed{color:var(--danger);background:color-mix(in srgb, var(--danger) 12%, transparent);}
+.emp-balance.zero{color:var(--muted);opacity:.7;}
 .emp-swatch{width:10px;height:10px;border-radius:3px;flex:none;box-shadow:inset 0 0 0 1px rgba(0,0,0,.12);}
 .emp-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .emp-hours{color:var(--muted);font-size:11px;white-space:nowrap;font-variant-numeric:tabular-nums;}
@@ -236,7 +237,6 @@ details>summary:hover{color:var(--text) !important;}
 .sidebar-hidden summary{cursor:pointer;font-size:11px;text-transform:uppercase;letter-spacing:.06em;font-weight:700;color:var(--muted);margin:2px 0 8px;list-style-position:inside;}
 .sidebar-hidden .emp-row{opacity:.6;}
 .emp-ctx-menu{position:fixed;z-index:200;min-width:170px;padding:6px;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow-lg);display:flex;flex-direction:column;gap:2px;animation:modal-in .12s ease-out;}
-.emp-target{font-weight:600;cursor:help;} .emp-target.owed{color:var(--warn);} .emp-target.ahead{color:var(--ok);}
 .status-dot{width:8px;height:8px;border-radius:50%;flex:none;}
 .status-dot.under{background:var(--ok);} /* green: still has room */
 .status-dot.ok{background:var(--warn);} /* orange: at/on target, full */
@@ -980,114 +980,92 @@ function getWeek(weekKey){
   if(!state.weeks[weekKey]) state.weeks[weekKey] = { employeeAdjustments:{}, shifts:[], fixedSynced:false, carryOverApplied:false };
   return state.weeks[weekKey];
 }
-/* Automatic carry-over ("report des écarts"): before a week is generated, each salaried employee's
-   gap from the previous week (hours worked − target) is carried into this week's target — hours
-   over reduce it, hours missing increase it. It's stored apart from the old manual carry-overs
-   (rattrapageMinutes) and recomputed on every generation, so regenerating never stacks it twice.
-   Only a planned previous week counts, and one that already got a manual carry-over is skipped. */
-// The carried balance never exceeds 8h either way — more would mean a whole extra (or missing) day.
-var MAX_CARRY_MINUTES=480;
-function applyAutoCarryOver(weekKey){
-  var prevKey=shiftWeekKey(weekKey,-1);
-  var prev=state.weeks[prevKey];
-  var week=getWeek(weekKey);
-  week.employeeAdjustments=week.employeeAdjustments||{};
-  var usable = prev && weekIsPlanned(prevKey) && !prev.carryOverApplied;
-  // The running balance restarts every year (the first week of a year starts from zero); what is
-  // left from the year before is entered by hand in the profile ("Report de l'année passée").
-  if(weekMonth(prevKey).year!==weekMonth(weekKey).year) usable=false;
-  applyYearCarryOver(weekKey);
-  state.employees.forEach(function(emp){
-    var adj=week.employeeAdjustments[emp.id];
-    if(adj) adj.autoCarryMinutes=0; // recomputed from scratch
-    if(!usable) return;
-    if(emp.reserveOvertime) return; // "heures sup. de côté": the gap stays in reserve, not carried
-    if(emp.worksFromHome || contractTypeInWeek(emp, prevKey)==="hourly" || contractTypeInWeek(emp, weekKey)==="hourly") return;
-    if(!weekDates(weekKey).some(function(d){ return isEmployedOn(emp, dateStr(d)); })) return; // not under contract this week
-    var diff=employeeUsedMinutes(emp.id, prevKey)-employeeTargetMinutes(emp, prevKey);
-    if(Math.abs(diff)<1) return;
-    adj=week.employeeAdjustments[emp.id]=adj||{vacationMinutes:0, rattrapageMinutes:0, targetOverrideMinutes:null};
-    adj.autoCarryMinutes=Math.max(-MAX_CARRY_MINUTES, Math.min(MAX_CARRY_MINUTES, -diff)); // running balance, capped
+/* Solde d'heures: every salaried employee has one running balance, the hours worked − the week's own
+   target over every planned week (+ hours ahead, − hours owed). Each week's target takes in the
+   balance built up before it: hours ahead lower it, hours owed raise it, the whole balance at once
+   (no cap) — what can't be planned simply stays on the balance for the weeks after.
+   With "heures sup. de côté" the target is never raised above contract hours: hours owed stay on
+   the balance, to be made up by hand (hours ahead still lower the target).
+   The balance runs on from one year to the next; a hand-entered year report with hours ("Report de
+   l'année passée", e.g. 2026 → 2027) replaces what the weeks before that year added up to.
+   It's stored as autoCarryMinutes and recomputed from scratch, so regenerating never stacks it. */
+function employeeHasBalanceInWeek(emp, weekKey){
+  return !emp.worksFromHome && contractTypeInWeek(emp, weekKey)!=="hourly" &&
+    weekDates(weekKey).some(function(d){ return isEmployedOn(emp, dateStr(d)); });
+}
+// The week's own target, before any carry-over: contract hours minus lost days and vacation.
+function employeeBaseTargetMinutes(emp, weekKey){
+  var adj=((state.weeks[weekKey]||{}).employeeAdjustments||{})[emp.id]||{};
+  if(adj.targetOverrideMinutes!=null) return adj.targetOverrideMinutes;
+  return Math.round(Math.max(0, employeeExpectedMinutes(emp, weekKey)-(adj.vacationMinutes||0))/30)*30;
+}
+function employeeWorkedMinutesInWeek(emp, weekKey){
+  return ((state.weeks[weekKey]||{}).shifts||[]).reduce(function(s,sh){ return sh.employeeId===emp.id ? s+toMin(sh.end)-toMin(sh.start) : s; }, 0);
+}
+function yearCarryHasHours(emp, year){
+  return yearCarryEntries(emp, year).some(function(c){ return c.hoursMinutes; });
+}
+/* One pass over the weeks, oldest first: the balance before each week (before[wk]) and what moved it
+   (steps: a year report, or a planned week's worked − target). `extraKey` adds a week that may not
+   exist yet, so its balance is known too. */
+function employeeBalanceTimeline(emp, extraKey){
+  var keys=Object.keys(state.weeks);
+  if(extraKey && keys.indexOf(extraKey)<0) keys.push(extraKey);
+  keys.sort();
+  var total=0, lastYear=null, before={}, steps=[];
+  keys.forEach(function(wk){
+    var y=weekMonth(wk).year;
+    if(y!==lastYear){
+      lastYear=y;
+      if(yearCarryHasHours(emp, y)){ total=yearCarryHoursMinutes(emp, y); steps.push({wk:wk, report:y-1, diff:total}); }
+    }
+    before[wk]=total;
+    if(!weekIsPlanned(wk) || !employeeHasBalanceInWeek(emp, wk)) return;
+    var worked=employeeWorkedMinutesInWeek(emp, wk), target=employeeBaseTargetMinutes(emp, wk);
+    steps.push({wk:wk, monday:weekDates(wk)[0], worked:worked, target:target, diff:worked-target});
+    total+=worked-target;
   });
+  return {before:before, steps:steps};
 }
-/* Report de l'année passée: the hours balance entered in the profile for year Y−1 is planned into
-   year Y, a part of it (MAX_CARRY_MINUTES at most) in each of the year's first weeks where the
-   employee has a target — overtime lowers the target, missing hours raise it. What is still to plan
-   after a week is kept in week.yearCarryLeft, so each week picks up where the one before stopped
-   (the latest earlier week of the same year that exists — oldest weeks take it first). */
-function yearCarryEntries(emp, year){
-  return (emp.yearCarryOvers||[]).filter(function(c){ return +c.fromYear===year-1; });
+function employeeBalanceBefore(emp, weekKey, timeline){
+  return (timeline||employeeBalanceTimeline(emp, weekKey)).before[weekKey]||0;
 }
-function yearCarryHoursMinutes(emp, year){
-  return yearCarryEntries(emp, year).reduce(function(s,c){ return s+(c.hoursMinutes||0); }, 0);
-}
-function yearCarryVacationDays(emp, year){
-  return yearCarryEntries(emp, year).reduce(function(s,c){ return s+(c.vacationDays||0); }, 0);
-}
-/* "Heures en réserve" of an employee who sets overtime aside: a running balance of every planned
-   week (hours worked − target, whole Monday–Sunday weeks) up to and including `weekKey`. It runs on
-   from one year to the next: a hand-entered year report with hours ("Report de l'année passée",
-   e.g. 2026 → 2027) replaces the computed balance of the weeks before that year. */
-function employeeReserveData(emp, weekKey){
-  var year=weekMonth(weekKey).year, from=null;
-  (emp.yearCarryOvers||[]).forEach(function(c){
-    var y=+c.fromYear+1;
-    if(c.hoursMinutes && y<=year && (from==null || y>from)) from=y;
-  });
-  var out={fromYear:from, carry: from!=null ? yearCarryHoursMinutes(emp, from) : 0, weeks:[], total:0};
-  out.total=out.carry;
-  Object.keys(state.weeks).sort().forEach(function(wk){
-    if(wk>weekKey || !weekIsPlanned(wk)) return;
-    if(from!=null && weekMonth(wk).year<from) return;
-    var dates=weekDates(wk), r=employeePeriodSummary(emp, dateStr(dates[0]), dateStr(dates[6]));
-    if(!r.hasTarget) return;
-    out.weeks.push({wk:wk, monday:dates[0], worked:r.worked, target:r.target, diff:r.worked-r.target});
-    out.total+=r.worked-r.target;
-  });
-  return out;
-}
-function employeeReserveMinutes(emp, weekKey){ return employeeReserveData(emp, weekKey).total; }
-// The weeks behind that reserve, one line each (shown in its tooltip so the total can be checked).
-function employeeReserveBreakdown(emp, weekKey){
-  var d=employeeReserveData(emp, weekKey), lines=[];
-  if(d.carry) lines.push("Report "+(d.fromYear-1)+" : "+fmtH(d.carry)+"h");
-  d.weeks.forEach(function(w){
-    if(Math.abs(w.diff)<1) return;
-    lines.push(w.wk.replace(/-W/," S")+" ("+fmtHuman(w.monday)+") : "+fmtH(w.worked)+"h / "+fmtH(w.target)+"h → "+fmtH(w.diff)+"h");
+// The steps behind the balance before `weekKey`, one line each (its tooltip, so it can be checked).
+function employeeBalanceBreakdown(timeline, weekKey){
+  var lines=[];
+  timeline.steps.forEach(function(s){
+    if(s.wk>=weekKey && !(s.report!=null && s.wk===weekKey)) return;
+    if(s.report!=null){ lines.push("Report "+s.report+" (remplace le solde) : "+fmtH(s.diff)+"h"); return; }
+    if(Math.abs(s.diff)<1) return;
+    lines.push(s.wk.replace(/-W/," S")+" ("+fmtHuman(s.monday)+") : "+fmtH(s.worked)+"h / "+fmtH(s.target)+"h → "+fmtH(s.diff)+"h");
   });
   return lines;
 }
-function applyYearCarryOver(weekKey){
-  var week=getWeek(weekKey), year=weekMonth(weekKey).year;
-  var before=null;
-  Object.keys(state.weeks).forEach(function(wk){
-    if(wk<weekKey && (!before || wk>before) && weekMonth(wk).year===year) before=wk;
-  });
-  var leftBefore = before ? (state.weeks[before].yearCarryLeft||{}) : null;
-  week.yearCarryLeft={};
+// How the balance moves this week's target (+ raises it, − lowers it).
+function balanceTargetShift(emp, balance){ return emp.reserveOvertime ? -Math.max(0, balance) : -balance; }
+function applyAutoCarryOver(weekKey, timelines){
+  var week=getWeek(weekKey);
+  week.employeeAdjustments=week.employeeAdjustments||{};
+  delete week.yearCarryLeft; // from the former spread-out year report
   state.employees.forEach(function(emp){
     var adj=week.employeeAdjustments[emp.id];
-    if(adj) adj.yearCarryMinutes=0; // recomputed from scratch
-    var remaining = emp.reserveOvertime ? 0 : // kept in reserve (see employeeReserveMinutes)
-      leftBefore ? (leftBefore[emp.id]||0) : -yearCarryHoursMinutes(emp, year); // overtime (+) → target lowered
-    var part=0;
-    var eligible = remaining && !emp.worksFromHome && contractTypeInWeek(emp, weekKey)!=="hourly" && !(adj && adj.targetOverrideMinutes!=null);
-    if(eligible){
-      var expected=employeeExpectedMinutes(emp, weekKey);
-      if(expected>0) part = remaining<0 ? Math.max(remaining, -Math.min(MAX_CARRY_MINUTES, expected)) : Math.min(remaining, MAX_CARRY_MINUTES);
-    }
-    if(part){
-      adj=week.employeeAdjustments[emp.id]=adj||{vacationMinutes:0, rattrapageMinutes:0, targetOverrideMinutes:null};
-      adj.yearCarryMinutes=part;
-    }
-    if(remaining-part) week.yearCarryLeft[emp.id]=remaining-part;
+    if(adj){ adj.autoCarryMinutes=0; adj.yearCarryMinutes=0; } // recomputed from scratch
+    if(!employeeHasBalanceInWeek(emp, weekKey)) return;
+    if(adj && (adj.targetOverrideMinutes!=null || adj.rattrapageMinutes)) return; // a target set by hand stands
+    if(employeeBaseTargetMinutes(emp, weekKey)<=0) return; // nothing planned this week (vacation…): it waits
+    var shift=balanceTargetShift(emp, employeeBalanceBefore(emp, weekKey, timelines && timelines[emp.id]));
+    if(Math.abs(shift)<1) return;
+    adj=week.employeeAdjustments[emp.id]=adj||{vacationMinutes:0, rattrapageMinutes:0, targetOverrideMinutes:null};
+    adj.autoCarryMinutes=shift;
   });
 }
-/* The carried-over balance is always recomputed from the weeks as they are now, oldest first, so
-   that regenerating or editing an earlier week updates every later week's target (a value saved
-   when the later week was generated would otherwise stay behind). */
+/* Recomputed from the weeks as they are now, so that regenerating or editing an earlier week
+   updates every later week's target. The balance never depends on the carries themselves (only on
+   hours worked and each week's own target), so one timeline per employee serves every week. */
 function refreshCarryOvers(){
-  Object.keys(state.weeks).sort().forEach(function(wk){ applyAutoCarryOver(wk); });
+  var timelines={};
+  state.employees.forEach(function(emp){ timelines[emp.id]=employeeBalanceTimeline(emp); });
+  Object.keys(state.weeks).sort().forEach(function(wk){ applyAutoCarryOver(wk, timelines); });
 }
 var MONTH_LABELS=["janvier","février","mars","avril","mai","juin","juillet","août","septembre","octobre","novembre","décembre"];
 function saturdaysInMonth(year, month){
@@ -2157,8 +2135,7 @@ function employeeTargetMinutes(emp, weekKey){
   var week=getWeek(weekKey);
   var adj=(week.employeeAdjustments && week.employeeAdjustments[emp.id]) || {};
   if(adj.targetOverrideMinutes!=null) return adj.targetOverrideMinutes;
-  var expected=employeeExpectedMinutes(emp, weekKey);
-  var target=Math.max(0, expected - (adj.vacationMinutes||0) + (adj.rattrapageMinutes||0) + (adj.autoCarryMinutes||0) + (adj.yearCarryMinutes||0));
+  var target=Math.max(0, employeeBaseTargetMinutes(emp, weekKey) + (adj.rattrapageMinutes||0) + (adj.autoCarryMinutes||0) + (adj.yearCarryMinutes||0));
   return Math.round(target/30)*30; // hours are planned to the nearest half hour (24.6h → 24.5h)
 }
 // The week's hours before any adjustment or carry-over: contract hours minus lost days.
@@ -4607,7 +4584,7 @@ function renderEmployeeProfile(empId){
     html+="<div class='field'><label class='opt-check'><input type='checkbox' id='ep-fulldays' "+(emp.fullDaysOnly?"checked":"")+"> <span><span class='opt-title'>Uniquement des journées complètes</span> — <span class='opt-desc'>la proposition automatique ne le/la planifie que par journées d'au moins "+(FULL_DAY_MIN/60)+"h de travail</span></span></label></div>";
     html+="<div class='field'><label class='opt-check'><input type='checkbox' id='ep-waivesat' "+(emp.waivesMonthlySaturdayOff?"checked":"")+"> <span><span class='opt-title'>Renonce au droit à un samedi de congé par mois</span> <span class='opt-desc'>(souhaite p.ex. travailler mar–sam)</span></span></label></div>";
     html+="<div class='field'><label class='opt-check'><input type='checkbox' id='ep-wfh' "+(emp.worksFromHome?"checked":"")+"> <span><span class='opt-title'>Flexible</span> — <span class='opt-desc'>gère son propre horaire ; la génération automatique ne l'utilise qu'en dernier recours et ne le/la force pas à 100% de sa cible</span></span></label></div>";
-    html+="<div class='field'><label class='opt-check'><input type='checkbox' id='ep-reserve' "+(emp.reserveOvertime?"checked":"")+"> <span><span class='opt-title'>Mettre les heures sup. de côté</span> — <span class='opt-desc'>l'écart d'une semaine (heures en plus / en moins) n'est pas reporté sur la suivante ni utilisé par la génération ; il reste en réserve (visible dans Planning et Données) et se rattrape à la main</span></span></label></div>";
+    html+="<div class='field'><label class='opt-check'><input type='checkbox' id='ep-reserve' "+(emp.reserveOvertime?"checked":"")+"> <span><span class='opt-title'>Mettre les heures sup. de côté</span> — <span class='opt-desc'>la génération automatique ne dépasse jamais les heures du contrat : les heures en moins restent sur le solde (visible dans Planning) et se rattrapent à la main ; les heures en plus réduisent toujours la cible des semaines suivantes</span></span></label></div>";
     html+="<div class='field'><label>Magasin(s) assigné(s)</label><div class='dow-toggles store-toggles'>"+state.stores.map(function(st){
       var acc=storeAccessState(emp, st.id);
       return "<button data-store='"+st.id+"' class='store-acc-"+acc+"' title='"+storeAccessTitle(acc)+"' style='width:auto;padding:0 8px'>"+escAttr(st.name)+"</button>";
@@ -4654,7 +4631,7 @@ function renderEmployeeProfile(empId){
     });
     html+="<button class='btn btn-sm' data-action='add-yc'>+ Ajouter un report</button>";
     html+="<p class='hint'>S'ajoute à l'année suivante (p.ex. 2026 → 2027) : les vacances restantes au droit de l'année, les heures au solde d'heures (Données). "+
-      (emp.reserveOvertime ? "Heures sup. mises de côté : la réserve continue d'elle-même d'une année à l'autre ; un report avec des heures la remplace par le montant saisi." : "Les heures sont aussi planifiées : réparties sur les premières semaines de l'année, 8h au plus par semaine (heures en plus → cible réduite, heures en moins → cible augmentée).")+"</p>";
+      "Le solde d'heures continue de lui-même d'une année à l'autre ; un report avec des heures le remplace par le montant saisi (heures en plus → cible réduite, heures en moins → cible augmentée)."+"</p>";
 
     if(isTrueAdmin() && emp.worksFromHome){
       html+="<h3>Heures imputées</h3>";
@@ -5091,25 +5068,33 @@ function renderSidebar(validation){
     var emp=item.emp, h=item.h;
     var dotTitle = contractTypeInWeek(emp, state.ui.currentWeekKey)==="hourly" ? "Horaire — pas d'objectif contraignant" :
       (h.status==="ok" ? "Cible atteinte — complet" : (h.status==="over"?"Au-dessus de la cible":"En dessous de la cible — encore disponible"));
-    var rd = emp.reserveOvertime ? employeeReserveData(emp, wk) : null;
-    var reserve = rd ? rd.total : 0;
-    if(Math.abs(reserve)<1) reserve=0;
-    // Target shown = this week's target minus the reserve built up *before* this week, so reaching
-    // it means the reserve is back to zero (reserve = before + worked − target).
-    var pt=fteInWeek(emp, wk)<1, before=0, targetHtml=fmtHoursDisplay(h.target, pt)+"h";
-    if(rd && h.target>0){
-      before=rd.total;
-      rd.weeks.forEach(function(w){ if(w.wk===wk) before-=w.diff; });
-      if(Math.abs(before)>=1 && fmtHoursDisplay(h.target-before, pt)!==fmtHoursDisplay(h.target, pt))
-        targetHtml="<span class='emp-target "+(before<0?"owed":"ahead")+"' title='"+escAttr("Objectif "+fmtHoursDisplay(h.target, pt)+"h "+(before<0?"+ ":"− ")+fmtHoursDisplay(Math.abs(before), pt)+"h "+(before<0?"à rattraper":"d'avance")+" (réserve avant cette semaine) — à atteindre pour remettre la réserve à zéro")+"'>"+fmtHoursDisplay(h.target-before, pt)+"h</span>";
+    // Solde d'heures (+ ahead, − owed) built up before this week, and under it what it does to this
+    // week's target (see employeeBalanceTimeline / applyAutoCarryOver).
+    var pt=fteInWeek(emp, wk)<1, hasBal=employeeHasBalanceInWeek(emp, wk), bal=0, tl=null;
+    if(hasBal){ tl=employeeBalanceTimeline(emp, wk); bal=employeeBalanceBefore(emp, wk, tl); if(Math.abs(bal)<1) bal=0; }
+    function hh(m){ return fmtHoursDisplay(Math.abs(m), pt)+"h"; }
+    var badge="", line="";
+    if(hasBal){
+      var tip="Solde d'heures avant cette semaine : heures travaillées − cible, cumulé sur les semaines planifiées (d'une année à l'autre). + d'avance, − à rattraper."+
+        (emp.reserveOvertime ? "\nHeures sup. de côté : la génération ne dépasse jamais les heures du contrat ; les heures en moins se rattrapent à la main." : "");
+      var lines=employeeBalanceBreakdown(tl, wk);
+      if(lines.length) tip+="\n\n"+lines.join("\n");
+      badge="<span class='emp-balance "+(bal>0?"ahead":bal<0?"owed":"zero")+"' title=\""+escAttr(tip)+"\">"+(bal>0?"+":bal<0?"−":"")+hh(bal)+"</span>";
+      if(bal){
+        var shift=(((getWeek(wk).employeeAdjustments||{})[emp.id])||{}).autoCarryMinutes||0;
+        if(Math.abs(shift)>=1) line=hh(employeeBaseTargetMinutes(emp, wk))+" "+(shift<0?"− ":"+ ")+hh(shift)+" "+(shift<0?"d'avance":"à rattraper")+" = "+hh(h.target);
+        else if(bal<0 && emp.reserveOvertime) line=hh(bal)+" à rattraper à la main";
+        else line="Solde pas appliqué cette semaine";
+      }
     }
-    return "<div class='emp-row"+(draggable?" draggable":"")+(reserve?" has-reserve":"")+"' data-emp='"+emp.id+"'"+(draggable?" draggable='true'":"")+">"+
+    return "<div class='emp-row"+(draggable?" draggable":"")+(line?" has-balance-line":"")+"' data-emp='"+emp.id+"'"+(draggable?" draggable='true'":"")+">"+
       "<span class='emp-swatch' style='background:"+emp.color+"'></span>"+
       "<span class='emp-name' title='"+escAttr(emp.name)+"'>"+escAttr(emp.name||emp.initials)+"</span>"+
       (sidebarPrefs.pinned.indexOf(emp.id)>=0 ? "<span class='emp-pin' title='Épinglé'>📌</span>" : "")+
-      "<span class='emp-hours'>"+fmtHoursDisplay(h.used, fteInWeek(emp, state.ui.currentWeekKey)<1)+"h/"+targetHtml+"</span>"+
+      badge+
+      "<span class='emp-hours'>"+fmtHoursDisplay(h.used, pt)+"h/"+fmtHoursDisplay(h.target, pt)+"h</span>"+
       "<span class='status-dot "+h.status+"' title='"+escAttr(dotTitle)+"'></span></div>"+
-      (reserve ? "<div class='emp-reserve' title='"+escAttr("Heures sup. mises de côté : solde cumulé des semaines planifiées (d'une année à l'autre), jusqu'à cette semaine incluse. Non reportées automatiquement sur la cible — à rattraper à la main.\n\n"+employeeReserveBreakdown(emp, state.ui.currentWeekKey).join("\n")).replace(/'/g,"&#39;")+"'>Heures en réserve <span>"+fmtDelta(reserve).replace("</span>","h</span>")+"</span></div>" : "");
+      (line ? "<div class='emp-balance-line'>"+line+"</div>" : "");
   }
   // Hidden employees leave their section for the collapsed "Masqués" list at the bottom; pinned
   // ones move to the top of their section (still grouped by status, so the drag rules are unchanged).
@@ -6052,10 +6037,7 @@ function employeePeriodSummary(emp, from, to){
     if(!weekDates(wk).some(function(d){ return isEmployedOn(emp, dateStr(d)); })) continue;
     // Leave out carried-over hours (rattrapage): they only move an earlier week's gap forward,
     // and counting them again here would double that gap in the overtime.
-    var adj=(state.weeks[wk].employeeAdjustments||{})[emp.id]||{};
-    var t=employeeTargetMinutes(emp, wk);
-    if(adj.targetOverrideMinutes==null) t-=(adj.rattrapageMinutes||0)+(adj.autoCarryMinutes||0)+(adj.yearCarryMinutes||0);
-    r.target+=t;
+    r.target+=employeeBaseTargetMinutes(emp, wk); // same as the balance (employeeBalanceTimeline)
   }
   // A flexible (worksFromHome) employee's confirmed logged hours ("Mes heures") count as worked
   // too -- their weeks usually hold no shift rows at all (weekIsPlanned above would otherwise skip
