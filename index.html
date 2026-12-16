@@ -5178,10 +5178,12 @@ function packLanes(shifts){
   // two different employees only share a lane if none of their segments overlap at all (non-overlapping half-days).
   var byEmp={};
   shifts.forEach(function(s){ (byEmp[s.employeeId]=byEmp[s.employeeId]||[]).push(s); });
+  // Ordered by who starts first; people starting at the same time are ordered by when their first
+  // piece ends (= their lunch break), so staggered breaks read left to right as 12:00, 12:30, 13:00…
+  function firstSeg(id){ return byEmp[id].reduce(function(m,s){ return !m || toMin(s.start)<toMin(m.start) ? s : m; }, null); }
   var empIds=Object.keys(byEmp).sort(function(a,b){
-    var aMin=Math.min.apply(null, byEmp[a].map(function(s){return toMin(s.start);}));
-    var bMin=Math.min.apply(null, byEmp[b].map(function(s){return toMin(s.start);}));
-    return aMin-bMin;
+    var fa=firstSeg(a), fb=firstSeg(b);
+    return toMin(fa.start)-toMin(fb.start) || toMin(fa.end)-toMin(fb.end);
   });
   var lanes=[]; // lanes[i] = list of {start,end} intervals already occupying that lane
   var laneOfEmp={};
