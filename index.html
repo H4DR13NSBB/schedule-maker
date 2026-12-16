@@ -3325,6 +3325,50 @@ function swapDaysForCoverage(weekKey){
     if(!improved) break;
   }
 }
+/* Lunch breaks staggered over 12:00–14:30, by who starts earliest: 2 people break at 12:00 and
+   13:00; 3 or more cascade half an hour apart — 12:00, 12:30, 13:00, 13:30, then round again —
+   and a break always ends by 14:30 (a 1h break starts 12:00–13:30, a 30min one 12:00–14:00). */
+var BREAK_WINDOW_START=720, BREAK_WINDOW_END=870;
+function spreadBreakStart(i, n, gap){
+  var slots=[];
+  for(var m=BREAK_WINDOW_START; m+gap<=BREAK_WINDOW_END; m+=30) slots.push(m);
+  if(!slots.length) slots.push(BREAK_WINDOW_START);
+  var preferred = n===2 ? [720,780][i] : slots[i % slots.length];
+  return {preferred:preferred, slots:slots};
+}
+/* Moves a person's break to `start` (keeping its length) if that leaves at least 1h of work on
+   each side; otherwise tries the other half-hour slots of the window, nearest first. */
+function placeBreak(p, preferred, slots){
+  var order=slots.slice().sort(function(x,y){ return Math.abs(x-preferred)-Math.abs(y-preferred) || x-y; });
+  for(var j=0;j<order.length;j++){
+    var st=order[j], en=st+p.gap;
+    if(st-p.from>=60 && p.to-en>=60){ p.a.end=fromMin(st); p.b.start=fromMin(en); return true; }
+  }
+  return false;
+}
+/* Re-spreads the lunch breaks of one store/day after people are dropped on it, removed from it or
+   moved to it: everyone there whose day is one morning + one afternoon piece around lunch (break of
+   30min–1h, not locked, not a fixed recurring pattern, nothing at another store that day) gets an
+   evenly spread break. Days where the store itself closes for lunch are left alone. */
+function rebalanceBreaks(weekKey, storeId, ds){
+  if(storeLunchClosure(getStore(storeId), ds)) return;
+  var week=getWeek(weekKey);
+  var byEmp={};
+  week.shifts.forEach(function(x){ if(x.date===ds) (byEmp[x.employeeId]=byEmp[x.employeeId]||[]).push(x); });
+  var ppl=[];
+  Object.keys(byEmp).forEach(function(empId){
+    var list=byEmp[empId].sort(function(a,b){ return toMin(a.start)-toMin(b.start); });
+    if(list.length!==2 || list[0].storeId!==storeId || list[1].storeId!==storeId) return;
+    if(list.some(function(x){ return x.locked || x.source==="fixed"; })) return;
+    var gap=toMin(list[1].start)-toMin(list[0].end);
+    if(gap<30 || gap>60) return;
+    var from=toMin(list[0].start), to=toMin(list[1].end);
+    if(!(from<BREAK_WINDOW_END && to>BREAK_WINDOW_START)) return;
+    ppl.push({a:list[0], b:list[1], gap:gap, from:from, to:to});
+  });
+  ppl.sort(function(x,y){ return x.from-y.from || (x.a.employeeId<y.a.employeeId?-1:1); });
+  ppl.forEach(function(p,i){ var sp=spreadBreakStart(i, ppl.length, p.gap); placeBreak(p, sp.preferred, sp.slots); });
+}
 /* Final lunch-break cascade, per store and day, among generated days split by one break around
    lunch: ordered by who starts earliest, 2 people break at 12:00 and 13:00; 3 or more rotate
    12:00, 12:30, 13:00, 12:00, … Each break keeps its length and the day its hours (at least 1h of
@@ -3334,7 +3378,6 @@ function swapDaysForCoverage(weekKey){
 function cascadeBreaks(weekKey){
   var week=getWeek(weekKey);
   var demand=buildDemandGrid(weekKey);
-  var STARTS=[720,750,780];
   function badSlots(storeId, ds){
     var n=0;
     ((demand[storeId]||{})[ds]||[]).forEach(function(sl){
@@ -3360,17 +3403,10 @@ function cascadeBreaks(weekKey){
   });
   Object.keys(groups).forEach(function(g){
     var ppl=groups[g].sort(function(x,y){ return x.from-y.from || (x.a.employeeId<y.a.employeeId?-1:1); });
-    var anchors = ppl.length===2 ? [720,780] : ppl.map(function(p,i){ return STARTS[i%3]; });
     var storeId=g.split("|")[0], ds=g.split("|")[1];
     var before=badSlots(storeId, ds);
     var saved=ppl.map(function(p){ return {aEnd:p.a.end, bStart:p.b.start}; });
-    ppl.forEach(function(p,i){
-      var order=[anchors[i]].concat(STARTS.filter(function(x){ return x!==anchors[i]; }));
-      for(var j=0;j<order.length;j++){
-        var st=order[j], en=st+p.gap;
-        if(st-p.from>=60 && p.to-en>=60){ p.a.end=fromMin(st); p.b.start=fromMin(en); break; }
-      }
-    });
+    ppl.forEach(function(p,i){ var sp=spreadBreakStart(i, ppl.length, p.gap); placeBreak(p, sp.preferred, sp.slots); });
     if(badSlots(storeId, ds)>before) ppl.forEach(function(p,i){ p.a.end=saved[i].aEnd; p.b.start=saved[i].bStart; });
   });
 }
@@ -5346,6 +5382,7 @@ function attachEmployeeDrop(body, storeId, ds, axisStart, hours, weekKey){
     segments.forEach(function(seg){
       week.shifts.push({id:uid(), storeId:storeId, employeeId:empId, date:ds, start:fromMin(seg[0]), end:fromMin(seg[1]), source:"manual", locked:false, note:""});
     });
+    rebalanceBreaks(weekKey, storeId, ds); // everyone's lunch breaks re-spread over 12:00–14:30
     saveState(); renderSchedule();
   });
 }
@@ -5480,6 +5517,7 @@ function onDragEnd(e){
     // Dragged out of every day column (sidebar, header, page margin, ...) — same "Supprimer" as
     // the edit modal's delete button, just via drag; the global undo stack covers it either way.
     week.shifts=week.shifts.filter(function(s){return s.id!==shift.id;});
+    rebalanceBreaks(weekKey, shift.storeId, shift.date);
     saveState(); renderSchedule();
     return;
   }
@@ -5499,6 +5537,10 @@ function onDragEnd(e){
   shift.date=targetDate;
   shift.start=fromMin(newStart); shift.end=fromMin(newEnd);
   if(shift.source==="fixed") shift.source="manual"; // manual edit overrides the recurring pattern from now on
+  if(targetDate!==ds.originDate){ // moved to another day: re-spread breaks on both days
+    rebalanceBreaks(weekKey, ds.storeId, ds.originDate);
+    rebalanceBreaks(weekKey, ds.storeId, targetDate);
+  }
   saveState(); renderSchedule();
 }
 
