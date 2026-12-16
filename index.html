@@ -1024,6 +1024,20 @@ function employeeReserveMinutes(emp, weekKey){
   var r=employeePeriodSummary(emp, year+"-01-01", dateStr(weekDates(weekKey)[6]));
   return yearCarryHoursMinutes(emp, year) + (r.hasTarget ? r.worked-r.target : 0);
 }
+// The weeks behind that reserve, one line each (shown in its tooltip so the total can be checked).
+function employeeReserveBreakdown(emp, weekKey){
+  var year=weekMonth(weekKey).year, lines=[], carry=yearCarryHoursMinutes(emp, year);
+  if(carry) lines.push("Report "+(year-1)+" : "+fmtH(carry)+"h");
+  Object.keys(state.weeks).sort().forEach(function(wk){
+    if(wk>weekKey || !weekIsPlanned(wk)) return;
+    var dates=weekDates(wk), sat=dateStr(dates[5]);
+    if(sat<year+"-01-01") return;
+    var r=employeePeriodSummary(emp, dateStr(dates[0]), dateStr(dates[6]));
+    if(!r.hasTarget || Math.abs(r.worked-r.target)<1) return;
+    lines.push(wk.replace(/^\d+-W/,"S")+" ("+fmtHuman(dates[0])+") : "+fmtH(r.worked)+"h / "+fmtH(r.target)+"h → "+fmtH(r.worked-r.target)+"h");
+  });
+  return lines;
+}
 function applyYearCarryOver(weekKey){
   var week=getWeek(weekKey), year=weekMonth(weekKey).year;
   var before=null;
@@ -4941,7 +4955,7 @@ function renderSidebar(validation){
       "<span class='emp-name' title='"+escAttr(emp.name)+"'>"+escAttr(emp.name||emp.initials)+"</span>"+
       "<span class='emp-hours'>"+fmtHoursDisplay(h.used, fteInWeek(emp, state.ui.currentWeekKey)<1)+"h/"+fmtHoursDisplay(h.target, fteInWeek(emp, state.ui.currentWeekKey)<1)+"h</span>"+
       "<span class='status-dot "+h.status+"' title='"+escAttr(dotTitle)+"'></span></div>"+
-      (reserve ? "<div class='emp-reserve' title='Heures sup. mises de côté : report de l&#39;année passée + écarts des semaines planifiées de l&#39;année, jusqu&#39;à cette semaine incluse. Non reportées automatiquement — à rattraper à la main.'>Heures en réserve <span>"+fmtDelta(reserve).replace("</span>","h</span>")+"</span></div>" : "");
+      (reserve ? "<div class='emp-reserve' title='"+escAttr("Heures sup. mises de côté : report de l'année passée + écarts des semaines planifiées de l'année, jusqu'à cette semaine incluse. Non reportées automatiquement — à rattraper à la main.\n\n"+employeeReserveBreakdown(emp, state.ui.currentWeekKey).join("\n")).replace(/'/g,"&#39;")+"'>Heures en réserve <span>"+fmtDelta(reserve).replace("</span>","h</span>")+"</span></div>" : "");
   }
   var html="<h3>Disponibles — glisser sur la grille</h3>";
   html += available.length ? available.map(function(it){return rowHtml(it,true);}).join("") : "<p class='empty-note'>Personne de disponible.</p>";
