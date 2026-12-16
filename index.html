@@ -2104,6 +2104,8 @@ function employeeWorkingDows(emp){
 // Days they normally work per week: their max days, never more than the days they aren't off.
 function employeeNormalDays(emp, weekKey){ return Math.min(employeeMaxWorkDays(emp, weekKey), employeeWorkingDows(emp).length); }
 // Their working days this week that are lost: public holiday, whole-day absence, outside contract.
+// A congé is not a lost day: it only says which day they'd rather not work, the week's hours stay
+// the same and go to their other days (unlike vacances or maladie, which are paid days off).
 function employeeLostWorkDays(emp, weekKey){
   var workDows=employeeWorkingDows(emp);
   var hourly=contractTypeInWeek(emp, weekKey)==="hourly";
@@ -2112,7 +2114,7 @@ function employeeLostWorkDays(emp, weekKey){
     var ds=dateStr(d);
     if(!isEmployedOn(emp, ds)) return true;
     if(!hourly && employeeObservesHoliday(emp, ds)) return true;
-    return (emp.absences||[]).some(function(ab){ return !ab.startTime && ds>=ab.startDate && ds<=ab.endDate; });
+    return (emp.absences||[]).some(function(ab){ return ab.type!=="dayoff" && !ab.startTime && ds>=ab.startDate && ds<=ab.endDate; });
   }).length;
 }
 // How many days they may work this particular week: a lost day is a day not worked, not a reason to
