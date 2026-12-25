@@ -453,7 +453,12 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
   /* Arrivée / Départ: plain light grey, lighter than a closed store (a patterned fill gets rasterised
      cell by cell and blows the PDF up to tens of MB). */
   .print-page .pgrid-day td.slot-buffer{background:#f0f0f0;}
-  .print-page .pgrid-day tr.half td.slot-open,.print-page .pgrid-day tr.half td.slot-buffer{border-bottom:1px dotted #bbb;}
+  /* Time lines across the whole grid, coloured blocks included: solid on the hour, dotted on the
+     half hour, so a shift's start/end can be read straight across from the time axis. */
+  .print-page .pgrid-day tr.hr-line td:not(.pgrid-block),.print-page .pgrid-axis tr.hr-line td{border-top:1px solid #777;}
+  .print-page .pgrid-day tr.half-line td:not(.pgrid-block){border-top:1px dotted #999;}
+  .print-page .pgrid-hline{position:absolute;left:0;right:0;height:0;border-top:1px solid rgba(0,0,0,.45);pointer-events:none;}
+  .print-page .pgrid-hline.half{border-top:1px dotted rgba(0,0,0,.35);}
   .print-page .pgrid-block{color:#111;font-weight:700;font-size:10px;line-height:1.15;border:1px solid rgba(0,0,0,.4);box-sizing:border-box;padding:0;position:relative;}
   .print-page .pgrid-label{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;writing-mode:vertical-rl;transform:rotate(180deg);white-space:nowrap;overflow:hidden;}
   .print-page .plegend{width:60%;border-collapse:collapse;font-size:18px;}
@@ -654,7 +659,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.08</span></footer>
+<footer class="app-version">Version <span id="app-version">1.09</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -1356,6 +1361,44 @@ function askChoice(title, text, choices, onPick, safe){
     btn.addEventListener("click", function(){ root.innerHTML=""; onPick(choices[+btn.getAttribute("data-choice")].value); });
   });
   root.querySelector("[data-action=cancel]").addEventListener("click", function(){ root.innerHTML=""; });
+}
+// Print dialog: a checkbox per store (all ticked to start) and, when askLayout, the layout choice.
+// onGo(stores, mode) gets the ticked stores; with a single store and no layout to choose it prints
+// straight away.
+function askPrintOptions(stores, askLayout, onGo){
+  if(stores.length<=1 && !askLayout){ onGo(stores, null); return; }
+  var root=document.getElementById("modal-root");
+  var html="<div class='modal-overlay' data-light-safe='1'><div class='modal' style='width:440px'><h3>Imprimer</h3>";
+  html+="<p style='margin:0 0 8px;font-weight:600'>Magasins</p>";
+  if(stores.length>1) html+="<label style='display:flex;gap:8px;align-items:center;margin:0 0 6px;color:var(--muted,#666)'><input type='checkbox' data-print-all checked> Tout cocher / décocher</label>";
+  html+="<div style='display:flex;flex-direction:column;gap:6px;margin:0 0 14px'>"+stores.map(function(st,i){
+    return "<label style='display:flex;gap:8px;align-items:center;cursor:pointer'><input type='checkbox' data-print-store='"+i+"' checked> "+escAttr(st.name)+"</label>";
+  }).join("")+"</div>";
+  if(askLayout){
+    html+="<p style='margin:0 0 8px;font-weight:600'>Mise en page</p><div style='display:flex;flex-direction:column;gap:6px'>";
+    html+="<label style='display:flex;gap:8px;align-items:center;cursor:pointer'><input type='radio' name='print-mode' value='full' checked> Un magasin par page, avec case de signature</label>";
+    html+="<label style='display:flex;gap:8px;align-items:center;cursor:pointer'><input type='radio' name='print-mode' value='compact'> Tous les magasins sur une page, sans signatures</label></div>";
+  }
+  html+="<div class='modal-actions'><div class='left'></div><button class='btn' data-action='cancel'>Annuler</button><button class='btn btn-primary' data-action='print-go'>Imprimer</button></div></div></div>";
+  root.innerHTML=html;
+  var boxes=Array.prototype.slice.call(root.querySelectorAll("[data-print-store]"));
+  var all=root.querySelector("[data-print-all]"), go=root.querySelector("[data-action=print-go]");
+  function refresh(){
+    var n=boxes.filter(function(b){ return b.checked; }).length;
+    go.disabled = n===0;
+    if(all){ all.checked = n===boxes.length; all.indeterminate = n>0 && n<boxes.length; }
+  }
+  boxes.forEach(function(b){ b.addEventListener("change", refresh); });
+  if(all) all.addEventListener("change", function(){ boxes.forEach(function(b){ b.checked=all.checked; }); refresh(); });
+  root.querySelector("[data-action=cancel]").addEventListener("click", function(){ root.innerHTML=""; });
+  go.addEventListener("click", function(){
+    var picked=stores.filter(function(st,i){ return boxes[i].checked; });
+    if(!picked.length) return;
+    var modeEl=root.querySelector("input[name=print-mode]:checked");
+    var mode=modeEl ? modeEl.value : null;
+    root.innerHTML="";
+    onGo(picked, mode);
+  });
 }
 /* Shared by the generate buttons. `baseWeeks` is what the button covers from the current week on.
    The single-week button (askLater) lets the user choose whether later weeks that already hold a
@@ -5847,6 +5890,17 @@ function openShiftModal(shiftId, weekKey){
 }
 
 /* ---------- 9. Print ---------- */
+// Row class for the time lines: a solid line where a row starts on the hour, dotted on the half hour.
+function printLineClass(slotStart){ return slotStart%60===0 ? "hr-line" : (slotStart%30===0 ? "half-line" : ""); }
+// The same lines drawn inside a coloured block (a rowspan cell), at each hour / half hour it covers.
+function printBlockLines(startMin, span, slot){
+  var out="";
+  for(var k=1;k<span;k++){
+    var m=startMin+k*slot;
+    if(m%30===0) out+="<div class='pgrid-hline"+(m%60===0?"":" half")+"' style='top:"+(k/span*100).toFixed(3)+"%'></div>";
+  }
+  return out;
+}
 function buildPrintPage(store, weekKey){
   var dates=weekDates(weekKey);
   var week=getWeek(weekKey);
@@ -5904,7 +5958,7 @@ function buildPrintPage(store, weekKey){
     html+="<table class='pgrid-axis'><thead><tr><th style='height:"+DAY_HEADER_MM+"mm'></th></tr></thead><tbody>";
     for(var mi=0; mi<slotCount; mi++){
       var slotStart=axisStart+mi*SLOT;
-      html+="<tr style='"+rowStyle+"'><td>"+(slotStart%60===0?fromMin(slotStart):"")+"</td></tr>";
+      html+="<tr style='"+rowStyle+"' class='"+printLineClass(slotStart)+"'><td>"+(slotStart%60===0?fromMin(slotStart):"")+"</td></tr>";
     }
     html+="</tbody></table>";
     dates.forEach(function(d, dayIdx){
@@ -5934,8 +5988,7 @@ function buildPrintPage(store, weekKey){
       var lunchStart=lunchClosure?toMin(lunchClosure.start):null, lunchEnd=lunchClosure?toMin(lunchClosure.end):null;
       var openMin = hours ? toMin(hours.open) : null, closeMin = hours ? toMin(hours.close) : null;
       for(var row=0; row<slotCount; row++){
-        // Dotted line every 30 min (row pairs), as on the editor grid.
-        html+="<tr style='"+rowStyle+"'"+((axisStart+(row+1)*SLOT)%30===0?" class='half'":"")+">";
+        html+="<tr style='"+rowStyle+"' class='"+printLineClass(axisStart+row*SLOT)+"'>";
         for(var lane=0; lane<laneCount; lane++){
           var shift=grid[lane][row];
           if(shift){
@@ -5944,7 +5997,7 @@ function buildPrintPage(store, weekKey){
             while(row+span<slotCount && grid[lane][row+span]===shift) span++;
             var emp=getEmployee(shift.employeeId);
             var label=emp?(emp.name||emp.initials):"?";
-            html+="<td class='pgrid-block' rowspan='"+span+"' style='background:"+(emp?emp.color:"#ccc")+"'><div class='pgrid-label'>"+escAttr(label)+"</div></td>";
+            html+="<td class='pgrid-block' rowspan='"+span+"' style='background:"+(emp?emp.color:"#ccc")+"'>"+printBlockLines(axisStart+row*SLOT, span, SLOT)+"<div class='pgrid-label'>"+escAttr(label)+"</div></td>";
           } else {
             var slotStart=axisStart+row*SLOT;
             var inLunch = lunchClosure && slotStart>=lunchStart && slotStart<lunchEnd;
@@ -6025,7 +6078,7 @@ function buildPrintPageCompact(store, weekKey){
   html+="<table class='pgrid-axis'><thead><tr><th></th></tr></thead><tbody>";
   for(var mi=0; mi<slotCount; mi++){
     var slotStart0=axisStart+mi*SLOT;
-    html+="<tr style='height:"+ROW_MM+"mm'><td>"+fromMin(slotStart0)+"</td></tr>";
+    html+="<tr style='height:"+ROW_MM+"mm' class='"+printLineClass(slotStart0)+"'><td>"+fromMin(slotStart0)+"</td></tr>";
   }
   html+="</tbody></table>";
   dates.forEach(function(d, dayIdx){
@@ -6050,7 +6103,7 @@ function buildPrintPageCompact(store, weekKey){
     var lunchClosure=storeLunchClosure(store, ds);
     var lunchStart=lunchClosure?toMin(lunchClosure.start):null, lunchEnd=lunchClosure?toMin(lunchClosure.end):null;
     for(var row=0; row<slotCount; row++){
-      html+="<tr style='height:"+ROW_MM+"mm'>";
+      html+="<tr style='height:"+ROW_MM+"mm' class='"+printLineClass(axisStart+row*SLOT)+"'>";
       for(var lane=0; lane<laneCount; lane++){
         var shift=grid[lane][row];
         if(shift){
@@ -6059,7 +6112,7 @@ function buildPrintPageCompact(store, weekKey){
           while(row+span<slotCount && grid[lane][row+span]===shift) span++;
           var emp=getEmployee(shift.employeeId);
           var label=emp?(emp.initials||emp.name):"?";
-          html+="<td class='pgrid-block' rowspan='"+span+"' style='background:"+(emp?emp.color:"#ccc")+"'><div class='pgrid-label-h'>"+escAttr(label)+"</div></td>";
+          html+="<td class='pgrid-block' rowspan='"+span+"' style='background:"+(emp?emp.color:"#ccc")+"'>"+printBlockLines(axisStart+row*SLOT, span, SLOT)+"<div class='pgrid-label-h'>"+escAttr(label)+"</div></td>";
         } else {
           var slotStart=axisStart+row*SLOT;
           var inLunch = lunchClosure && slotStart>=lunchStart && slotStart<lunchEnd;
@@ -7288,28 +7341,23 @@ function startApp(){
   document.getElementById("btn-print-all").addEventListener("click", function(){
     var title="Plannings — "+weekDisplay(state.ui.currentWeekKey);
     // An employee only ever prints their own store(s), for their own reference, so always gets the
-    // no-signature version directly. A manager always gets the one-magasin-per-page, with-signature
-    // version directly too -- simpler for a less computer-proficient person than being asked to
-    // choose a layout they may not understand the difference between. Only the admin, who may need
-    // either version depending who it's for, is actually asked.
-    if(currentProfile && currentProfile.role==="employee"){ doPrintCompact(myPrintStores(), title); return; }
-    if(currentProfile && currentProfile.role==="manager"){ doPrint(myPrintStores(), title); return; }
-    askChoice("Imprimer",
-      "Choisissez la mise en page.",
-      [{label:"Un magasin par page, avec case de signature", value:"full"},
-       {label:"Tous les magasins sur une page, sans signatures", value:"compact"}],
-      function(mode){
-        var isAdmin=!currentProfile || currentProfile.role==="admin"; // offline: single user, treated as admin
-        if(isAdmin && !isAdminLight()){
-          getWeek(state.ui.currentWeekKey).printedAt=new Date().toISOString();
-          setWeekStoresFrozen(state.ui.currentWeekKey, myPrintStores().map(function(st){ return st.id; }), true); // a printed / sent week is locked until unlocked
-          renderSchedule();
-          saveState();
-          saveJSONFile(stampedFileName("save"), true);
-        }
-        if(mode==="compact") doPrintCompact(myPrintStores(), title);
-        else doPrint(myPrintStores(), title);
-      }, true);
+    // no-signature version. A manager always gets the one-magasin-per-page, with-signature version
+    // -- simpler for a less computer-proficient person than choosing a layout. Only the admin, who
+    // may need either version depending who it's for, is asked. Everyone ticks which stores to print.
+    var role=currentProfile ? currentProfile.role : "admin"; // offline: single user, treated as admin
+    var fixedMode = role==="employee" ? "compact" : role==="manager" ? "full" : null;
+    askPrintOptions(myPrintStores(), !fixedMode, function(stores, mode){
+      mode = fixedMode || mode;
+      if(role==="admin" && !isAdminLight()){
+        getWeek(state.ui.currentWeekKey).printedAt=new Date().toISOString();
+        setWeekStoresFrozen(state.ui.currentWeekKey, stores.map(function(st){ return st.id; }), true); // a printed / sent week is locked until unlocked
+        renderSchedule();
+        saveState();
+        saveJSONFile(stampedFileName("save"), true);
+      }
+      if(mode==="compact") doPrintCompact(stores, title);
+      else doPrint(stores, title);
+    });
   });
   document.getElementById("btn-share").addEventListener("click", function(){
     var wk=state.ui.currentWeekKey, stores=currentManagedStores();
