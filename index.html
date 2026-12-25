@@ -429,58 +429,63 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
   color:#fff;border:none;border-radius:10px;padding:14px 22px;font-size:16px;font-weight:700;
   box-shadow:0 4px 16px rgba(0,0,0,.35);visibility:visible!important;}
 #print-close-overlay.show{display:block!important;}
+/* Printed / PDF schedule layout. Only ever visible inside #printArea (print) or the off-screen
+   #pdfArea used to draw the PDF, so these rules are harmless on screen. */
+.print-page{padding:6mm;position:relative;height:246mm;box-sizing:border-box;display:flex;flex-direction:column;}
+.print-page .pbottom-row{display:flex;align-items:stretch;gap:6mm;}
+.print-page .pbottom-row .plegend{flex:none;}
+.print-page .plogo-box{flex:1;display:flex;align-items:flex-start;justify-content:center;min-width:0;}
+.print-page .print-logo{height:40mm;width:auto;max-width:70mm;object-fit:contain;} /* fixed size */
+.print-page h2{margin:0 0 4px;font-size:44px;color:#111;}
+.print-page .sub{color:#444;font-size:16px;margin-bottom:8px;}
+.print-page table{width:100%;border-collapse:collapse;font-size:11.5px;}
+.print-page th,.print-page td{border:1px solid #999;padding:3px 5px;}
+.print-page .pgrid-wrap{display:flex;border:2px solid #000;margin-bottom:6mm;}
+.print-page .pgrid-axis{flex:none;width:13mm;border-collapse:collapse;}
+.print-page .pgrid-axis th,.print-page .pgrid-axis td{border:none;padding:0;font-size:10px;font-weight:600;text-align:right;padding-right:3px;box-sizing:border-box;vertical-align:top;}
+.print-page .pgrid-day{flex:1;border-left:2px solid #000;border-collapse:collapse;table-layout:fixed;}
+.print-page .pgrid-day th{border-bottom:1px solid #999;padding:2px 0;font-size:13px;line-height:1.25;box-sizing:border-box;text-align:center;color:#000;}
+.print-page .pgrid-day td{border:none;box-sizing:border-box;padding:0;}
+.print-page .pgrid-day td.slot-closed{background:#e2e2e2;}
+/* Arrivée / Départ: plain light grey, lighter than a closed store (a patterned fill gets rasterised
+   cell by cell and blows the PDF up to tens of MB). */
+.print-page .pgrid-day td.slot-buffer{background:#f0f0f0;}
+/* Time lines across the whole grid, coloured blocks included: solid on the hour, dotted on the
+   half hour, so a shift's start/end can be read straight across from the time axis. */
+.print-page .pgrid-day tr.hr-line td:not(.pgrid-block),.print-page .pgrid-axis tr.hr-line td{border-top:1px solid #777;}
+.print-page .pgrid-day tr.half-line td:not(.pgrid-block){border-top:1px dotted #999;}
+.print-page .pgrid-hline{position:absolute;left:0;right:0;height:0;border-top:1px solid rgba(0,0,0,.45);pointer-events:none;}
+.print-page .pgrid-hline.half{border-top:1px dotted rgba(0,0,0,.35);}
+.print-page .pgrid-block{color:#111;font-weight:700;font-size:10px;line-height:1.15;border:1px solid rgba(0,0,0,.4);box-sizing:border-box;padding:0;position:relative;}
+.print-page .pgrid-label{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;writing-mode:vertical-rl;transform:rotate(180deg);white-space:nowrap;overflow:hidden;}
+.print-page .plegend{width:60%;border-collapse:collapse;font-size:18px;}
+.print-page .plegend th,.print-page .plegend td{border:2px solid #000;padding:2px 2px;text-align:center;box-sizing:border-box;line-height:1.1;}
+.print-page .plegend th{font-size:20px;}
+.print-page .plegend td.pname{text-align:left;font-weight:700;color:#111;padding-left:4px;}
+.print-page .psign{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:auto;}
+.print-page .psign th,.print-page .psign td{border:2px solid #000;padding:2px 2px;box-sizing:border-box;line-height:1.1;}
+.print-page .psign th{font-size:22px;}
+.print-page .psign td.psign-name{text-align:left;font-weight:700;color:#111;width:35%;padding-left:6px;font-size:22px;}
+.print-page .psign td.psign-box{width:45%;}
+/* Compact combined printout: natural flowing height instead of forcing exactly one page per
+   store, smaller fonts/rows, no signatures -- an overview rather than the per-store document. */
+.print-page-compact{height:auto!important;display:block!important;}
+.print-page-compact .pstore-compact{margin-bottom:5mm;break-inside:avoid;}
+.print-page-compact h3{margin:0 0 2mm;font-size:13px;color:#111;}
+.print-page-compact .pcompact-closed{font-size:10px;color:#444;margin:0 0 4mm;}
+.print-page-compact .pgrid-wrap{margin-bottom:0;}
+.print-page-compact .pgrid-axis th,.print-page-compact .pgrid-axis td{font-size:6.5px;}
+.print-page-compact .pgrid-day th{font-size:7.5px;line-height:1.1;padding:1px 0;}
+.print-page-compact .pgrid-block{font-size:6.5px;}
+.print-page-compact .pgrid-label-h{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden;color:#111;font-weight:700;}
+#pdfArea{position:fixed;left:-20000px;top:0;width:194mm;background:#fff;color:#111;}
+#pdfArea .print-page-compact{padding:0;}
 @media print{
   body *{visibility:hidden;}
   #printArea, #printArea *{visibility:visible; -webkit-print-color-adjust:exact; print-color-adjust:exact; color-adjust:exact;}
   #printArea{display:block;position:absolute;left:0;top:0;width:100%;}
-  .print-page{page-break-after:always;padding:6mm;position:relative;height:246mm;box-sizing:border-box;display:flex;flex-direction:column;}
-  .print-page .pbottom-row{display:flex;align-items:stretch;gap:6mm;}
-  .print-page .pbottom-row .plegend{flex:none;}
-  .print-page .plogo-box{flex:1;display:flex;align-items:flex-start;justify-content:center;min-width:0;}
-  .print-page .print-logo{height:40mm;width:auto;max-width:70mm;object-fit:contain;} /* fixed size */
+  .print-page{page-break-after:always;}
   .print-page:last-child{page-break-after:auto;}
-  .print-page h2{margin:0 0 4px;font-size:44px;color:#111;}
-  .print-page .sub{color:#444;font-size:16px;margin-bottom:8px;}
-  .print-page table{width:100%;border-collapse:collapse;font-size:11.5px;}
-  .print-page th,.print-page td{border:1px solid #999;padding:3px 5px;}
-  .print-page .pgrid-wrap{display:flex;border:2px solid #000;margin-bottom:6mm;}
-  .print-page .pgrid-axis{flex:none;width:13mm;border-collapse:collapse;}
-  .print-page .pgrid-axis th,.print-page .pgrid-axis td{border:none;padding:0;font-size:10px;font-weight:600;text-align:right;padding-right:3px;box-sizing:border-box;vertical-align:top;}
-  .print-page .pgrid-day{flex:1;border-left:2px solid #000;border-collapse:collapse;table-layout:fixed;}
-  .print-page .pgrid-day th{border-bottom:1px solid #999;padding:2px 0;font-size:13px;line-height:1.25;box-sizing:border-box;text-align:center;color:#000;}
-  .print-page .pgrid-day td{border:none;box-sizing:border-box;padding:0;}
-  .print-page .pgrid-day td.slot-closed{background:#e2e2e2;}
-  /* Arrivée / Départ: plain light grey, lighter than a closed store (a patterned fill gets rasterised
-     cell by cell and blows the PDF up to tens of MB). */
-  .print-page .pgrid-day td.slot-buffer{background:#f0f0f0;}
-  /* Time lines across the whole grid, coloured blocks included: solid on the hour, dotted on the
-     half hour, so a shift's start/end can be read straight across from the time axis. */
-  .print-page .pgrid-day tr.hr-line td:not(.pgrid-block),.print-page .pgrid-axis tr.hr-line td{border-top:1px solid #777;}
-  .print-page .pgrid-day tr.half-line td:not(.pgrid-block){border-top:1px dotted #999;}
-  .print-page .pgrid-hline{position:absolute;left:0;right:0;height:0;border-top:1px solid rgba(0,0,0,.45);pointer-events:none;}
-  .print-page .pgrid-hline.half{border-top:1px dotted rgba(0,0,0,.35);}
-  .print-page .pgrid-block{color:#111;font-weight:700;font-size:10px;line-height:1.15;border:1px solid rgba(0,0,0,.4);box-sizing:border-box;padding:0;position:relative;}
-  .print-page .pgrid-label{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;writing-mode:vertical-rl;transform:rotate(180deg);white-space:nowrap;overflow:hidden;}
-  .print-page .plegend{width:60%;border-collapse:collapse;font-size:18px;}
-  .print-page .plegend th,.print-page .plegend td{border:2px solid #000;padding:2px 2px;text-align:center;box-sizing:border-box;line-height:1.1;}
-  .print-page .plegend th{font-size:20px;}
-  .print-page .plegend td.pname{text-align:left;font-weight:700;color:#111;padding-left:4px;}
-  .print-page .psign{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:auto;}
-  .print-page .psign th,.print-page .psign td{border:2px solid #000;padding:2px 2px;box-sizing:border-box;line-height:1.1;}
-  .print-page .psign th{font-size:22px;}
-  .print-page .psign td.psign-name{text-align:left;font-weight:700;color:#111;width:35%;padding-left:6px;font-size:22px;}
-  .print-page .psign td.psign-box{width:45%;}
-  /* Compact combined printout: natural flowing height instead of forcing exactly one page per
-     store, smaller fonts/rows, no signatures -- an overview rather than the per-store document. */
-  .print-page-compact{height:auto!important;display:block!important;}
-  .print-page-compact .pstore-compact{margin-bottom:5mm;break-inside:avoid;}
-  .print-page-compact h3{margin:0 0 2mm;font-size:13px;color:#111;}
-  .print-page-compact .pcompact-closed{font-size:10px;color:#444;margin:0 0 4mm;}
-  .print-page-compact .pgrid-wrap{margin-bottom:0;}
-  .print-page-compact .pgrid-axis th,.print-page-compact .pgrid-axis td{font-size:6.5px;}
-  .print-page-compact .pgrid-day th{font-size:7.5px;line-height:1.1;padding:1px 0;}
-  .print-page-compact .pgrid-block{font-size:6.5px;}
-  .print-page-compact .pgrid-label-h{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden;color:#111;font-weight:700;}
   @page{size:A4 portrait;margin:8mm;}
 }
 </style>
@@ -659,7 +664,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.09</span></footer>
+<footer class="app-version">Version <span id="app-version">1.10</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -1379,7 +1384,7 @@ function askPrintOptions(stores, askLayout, onGo){
     html+="<label style='display:flex;gap:8px;align-items:center;cursor:pointer'><input type='radio' name='print-mode' value='full' checked> Un magasin par page, avec case de signature</label>";
     html+="<label style='display:flex;gap:8px;align-items:center;cursor:pointer'><input type='radio' name='print-mode' value='compact'> Tous les magasins sur une page, sans signatures</label></div>";
   }
-  html+="<div class='modal-actions'><div class='left'></div><button class='btn' data-action='cancel'>Annuler</button><button class='btn btn-primary' data-action='print-go'>Imprimer</button></div></div></div>";
+  html+="<div class='modal-actions'><div class='left'></div><button class='btn' data-action='cancel'>Annuler</button><button class='btn btn-primary' data-action='print-go'>Enregistrer le PDF</button></div></div></div>";
   root.innerHTML=html;
   var boxes=Array.prototype.slice.call(root.querySelectorAll("[data-print-store]"));
   var all=root.querySelector("[data-print-all]"), go=root.querySelector("[data-action=print-go]");
@@ -6137,6 +6142,98 @@ function doPrintCompact(stores, title){
   window.print();
 }
 
+/* ---------- 9a. PDF: the same pages, saved straight to a file (no print dialog) ---------- */
+// The pages are laid out off-screen (#pdfArea), photographed by html-to-image (the browser draws
+// them itself, so vertical names etc. look exactly as printed) and assembled into an A4 PDF with
+// jsPDF. The file goes into the connected save folder, or to Downloads when none is connected.
+// Both libraries are only fetched the first time a PDF is made.
+var PDF_LIBS=["https://cdn.jsdelivr.net/npm/html-to-image@1.11.11/dist/html-to-image.js",
+              "https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"];
+function loadScriptOnce(src){
+  return new Promise(function(resolve, reject){
+    if(document.querySelector("script[data-src='"+src+"']")) return resolve();
+    var el=document.createElement("script");
+    el.src=src; el.setAttribute("data-src", src);
+    el.onload=function(){ resolve(); };
+    el.onerror=function(){ el.remove(); reject(new Error("bibliothèque PDF introuvable (connexion internet ?)")); };
+    document.head.appendChild(el);
+  });
+}
+// The logo as a data URL, so it's embedded in the picture. A page opened from disk can't read its
+// own image files back, so there it's simply left out rather than failing the whole PDF.
+function logoDataURL(){
+  return new Promise(function(resolve){
+    if(!logoSrc) return resolve(null);
+    var img=new Image();
+    img.onload=function(){
+      try{
+        var c=document.createElement("canvas"); c.width=img.naturalWidth; c.height=img.naturalHeight;
+        c.getContext("2d").drawImage(img,0,0);
+        resolve(c.toDataURL("image/png"));
+      }catch(e){ resolve(null); }
+    };
+    img.onerror=function(){ resolve(null); };
+    img.src=logoSrc;
+  });
+}
+function savePDFBlob(blob, fileName){
+  if(savesDir && savesDirGranted){
+    return savesDir.getFileHandle(fileName, {create:true}).then(function(fh){ return fh.createWritable(); })
+      .then(function(w){ return w.write(blob).then(function(){ return w.close(); }); })
+      .then(function(){ return "« "+savesDir.name+" »"; });
+  }
+  var a=document.createElement("a");
+  a.href=URL.createObjectURL(blob); a.download=fileName;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(function(){ URL.revokeObjectURL(a.href); }, 10000);
+  return Promise.resolve("Téléchargements");
+}
+function showPDFBusy(on){
+  var root=document.getElementById("modal-root");
+  root.innerHTML = on ? "<div class='modal-overlay' data-light-safe='1'><div class='modal' style='width:320px;text-align:center'><h3>Création du PDF…</h3><p style='margin:0'>Un instant.</p></div></div>" : "";
+}
+function savePrintPDF(stores, mode){
+  var weekKey=state.ui.currentWeekKey;
+  var fileName=("Plannings_"+weekDisplay(weekKey)+(stores.length===1?"_"+stores[0].name:"")+(mode==="compact"?"_resume":"")+"_"+stampedFileName("pdf").replace(/_pdf\.json$/,"")+".pdf")
+    .replace(/[\\/:*?"<>|]+/g,"-").replace(/\s+/g,"_");
+  var area=document.createElement("div");
+  area.id="pdfArea";
+  showPDFBusy(true);
+  return Promise.all(PDF_LIBS.map(loadScriptOnce)).then(function(){ return logoDataURL(); }).then(function(logoData){
+    area.innerHTML = mode==="compact"
+      ? "<div class='print-page print-page-compact'>"+stores.map(function(s){ return buildPrintPageCompact(s, weekKey); }).join("")+"</div>"
+      : stores.map(function(s){ return buildPrintPage(s, weekKey); }).join("");
+    area.querySelectorAll("img.print-logo").forEach(function(im){ if(logoData) im.src=logoData; else im.remove(); });
+    document.body.appendChild(area);
+    // One picture per printed page; for the summary layout, one per store, packed onto as few
+    // A4 pages as fit without cutting a store in two.
+    var parts=Array.prototype.slice.call(area.querySelectorAll(mode==="compact" ? ".pstore-compact" : ".print-page"));
+    var jsPDF=window.jspdf.jsPDF;
+    var pdf=new jsPDF({orientation:"portrait", unit:"mm", format:"a4", compress:true});
+    var M=8, W=210-2*M, H=297-2*M, y=M, first=true;
+    var opts={pixelRatio:2.5, backgroundColor:"#ffffff", skipFonts:true, cacheBust:false};
+    return parts.reduce(function(chain, el){
+      return chain.then(function(){ return htmlToImage.toCanvas(el, opts); }).then(function(canvas){
+        var h=W*canvas.height/canvas.width, w=W;
+        if(h>H){ w=W*H/h; h=H; } // never taller than a page
+        if(mode==="compact"){
+          if(!first && y+h>M+H){ pdf.addPage(); y=M; }
+        } else {
+          if(!first) pdf.addPage();
+          y=M;
+        }
+        pdf.addImage(canvas.toDataURL("image/jpeg", 0.92), "JPEG", M+(W-w)/2, y, w, h);
+        y+=h+4; first=false;
+      });
+    }, Promise.resolve()).then(function(){ return savePDFBlob(pdf.output("blob"), fileName); });
+  }).then(function(where){
+    area.remove(); showPDFBusy(false);
+    alert("PDF enregistré dans "+where+" :\n"+fileName);
+  }).catch(function(e){
+    area.remove(); showPDFBusy(false);
+    alert("Échec de la création du PDF : "+(e && e.message || e));
+  });
+}
 
 /* ---------- 9b. Données: per-employee summary ---------- */
 // Computed from the app's data (the same content as the JSON saves). Only planned weeks count, so
@@ -7339,7 +7436,7 @@ function startApp(){
     renderSchedule();
   });
   document.getElementById("btn-print-all").addEventListener("click", function(){
-    var title="Plannings — "+weekDisplay(state.ui.currentWeekKey);
+    // Saves a PDF straight away (see savePrintPDF), no browser print dialog.
     // An employee only ever prints their own store(s), for their own reference, so always gets the
     // no-signature version. A manager always gets the one-magasin-per-page, with-signature version
     // -- simpler for a less computer-proficient person than choosing a layout. Only the admin, who
@@ -7355,8 +7452,7 @@ function startApp(){
         saveState();
         saveJSONFile(stampedFileName("save"), true);
       }
-      if(mode==="compact") doPrintCompact(stores, title);
-      else doPrint(stores, title);
+      savePrintPDF(stores, mode || "full");
     });
   });
   document.getElementById("btn-share").addEventListener("click", function(){
