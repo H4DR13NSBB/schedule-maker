@@ -664,7 +664,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.12</span></footer>
+<footer class="app-version">Version <span id="app-version">1.13</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -6194,10 +6194,10 @@ function showPDFBusy(on){
 }
 function savePrintPDF(stores, mode){
   var weekKey=state.ui.currentWeekKey;
-  // e.g. "2027 S01 (04.01-10.01).pdf"; " - Nyon" when only one store, " - résumé" for the summary.
+  // e.g. "2027 S01 (04.01-10.01).pdf"; " - Nyon" added only when a single store is saved.
   var wd=weekDates(weekKey);
   var fileName=(weekDisplay(weekKey)+" ("+pad2(wd[0].getDate())+"."+pad2(wd[0].getMonth()+1)+"-"+pad2(wd[6].getDate())+"."+pad2(wd[6].getMonth()+1)+")"
-    +(stores.length===1?" - "+stores[0].name:"")+(mode==="compact"?" - résumé":"")+".pdf").replace(/[\\/:*?"<>|]+/g,"-");
+    +(stores.length===1?" - "+stores[0].name:"")+".pdf").replace(/[\\/:*?"<>|]+/g,"-");
   var area=document.createElement("div");
   area.id="pdfArea";
   showPDFBusy(true);
