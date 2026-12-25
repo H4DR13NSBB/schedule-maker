@@ -664,7 +664,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.10</span></footer>
+<footer class="app-version">Version <span id="app-version">1.11</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -7450,7 +7450,10 @@ function startApp(){
         setWeekStoresFrozen(state.ui.currentWeekKey, stores.map(function(st){ return st.id; }), true); // a printed / sent week is locked until unlocked
         renderSchedule();
         saveState();
-        saveJSONFile(stampedFileName("save"), true);
+        // Backup of the data next to the PDF -- only into a connected save folder, never as a
+        // download (a browser without folder access, e.g. Firefox, would otherwise hand the user
+        // a .json to deal with on every print).
+        if(savesDir && savesDirGranted) saveJSONFile(stampedFileName("save"), true);
       }
       savePrintPDF(stores, mode || "full");
     });
