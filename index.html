@@ -442,9 +442,12 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
 .print-page th,.print-page td{border:1px solid #999;padding:3px 5px;}
 .print-page .pgrid-wrap{display:flex;border:2px solid #000;margin-bottom:6mm;}
 .print-page .pgrid-axis{flex:none;width:13mm;border-collapse:collapse;}
-.print-page .pgrid-axis th,.print-page .pgrid-axis td{border:none;padding:0;font-size:10px;font-weight:600;text-align:right;padding-right:3px;box-sizing:border-box;vertical-align:top;}
+.print-page .pgrid-axis th,.print-page .pgrid-axis td{border:none;padding:0;font-size:10px;font-weight:600;text-align:right;padding-right:3px;box-sizing:border-box;vertical-align:top;position:relative;}
+/* The time label sits on its line without taking any height, so the axis rows are exactly as tall
+   as the day rows (a label taller than its row used to stretch the axis and drift out of line). */
+.print-page .ptime{position:absolute;right:3px;top:0;transform:translateY(-50%);line-height:1;white-space:nowrap;}
 .print-page .pgrid-day{flex:1;border-left:2px solid #000;border-collapse:collapse;table-layout:fixed;}
-.print-page .pgrid-day th{border-bottom:1px solid #999;padding:2px 0;font-size:13px;line-height:1.25;box-sizing:border-box;text-align:center;color:#000;}
+.print-page .pgrid-day th{border:none;box-shadow:inset 0 -1px 0 #999;padding:2px 0;font-size:13px;line-height:1.25;box-sizing:border-box;text-align:center;color:#000;}
 .print-page .pgrid-day td{border:none;box-sizing:border-box;padding:0;}
 .print-page .pgrid-day td.slot-closed{background:#e2e2e2;}
 /* Arrivée / Départ: plain light grey, lighter than a closed store (a patterned fill gets rasterised
@@ -452,11 +455,13 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
 .print-page .pgrid-day td.slot-buffer{background:#f0f0f0;}
 /* Time lines across the whole grid, coloured blocks included: solid on the hour, dotted on the
    half hour, so a shift's start/end can be read straight across from the time axis. */
-.print-page .pgrid-day tr.hr-line td:not(.pgrid-block),.print-page .pgrid-axis tr.hr-line td{border-top:1px solid #777;}
-.print-page .pgrid-day tr.half-line td:not(.pgrid-block){border-top:1px dotted #999;}
+/* Drawn as shadows / backgrounds, never borders: a border adds height to some rows and not others,
+   which pushes the days and the time axis out of line. */
+.print-page .pgrid-day tr.hr-line td:not(.pgrid-block),.print-page .pgrid-axis tr.hr-line td{box-shadow:inset 0 1px 0 #777;}
+.print-page .pgrid-day tr.half-line td:not(.pgrid-block){background-image:linear-gradient(to right,#999 50%,transparent 50%);background-size:4px 1px;background-repeat:repeat-x;background-position:0 0;}
 .print-page .pgrid-hline{position:absolute;left:0;right:0;height:0;border-top:1px solid rgba(0,0,0,.45);pointer-events:none;}
 .print-page .pgrid-hline.half{border-top:1px dotted rgba(0,0,0,.35);}
-.print-page .pgrid-block{color:#111;font-weight:700;font-size:10px;line-height:1.15;border:1px solid rgba(0,0,0,.4);box-sizing:border-box;padding:0;position:relative;}
+.print-page .pgrid-block{color:#111;font-weight:700;font-size:10px;line-height:1.15;border:none;box-shadow:inset 0 0 0 1px rgba(0,0,0,.4);box-sizing:border-box;padding:0;position:relative;}
 .print-page .pgrid-label{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;writing-mode:vertical-rl;transform:rotate(180deg);white-space:nowrap;overflow:hidden;}
 .print-page .plegend{width:60%;border-collapse:collapse;font-size:18px;}
 .print-page .plegend th,.print-page .plegend td{border:2px solid #000;padding:2px 2px;text-align:center;box-sizing:border-box;line-height:1.1;}
@@ -475,7 +480,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
 .print-page-compact .pcompact-closed{font-size:10px;color:#444;margin:0 0 4mm;}
 .print-page-compact .pgrid-wrap{margin-bottom:0;}
 .print-page-compact .pgrid-axis th,.print-page-compact .pgrid-axis td{font-size:6.5px;}
-.print-page-compact .pgrid-day th{font-size:7.5px;line-height:1.1;padding:1px 0;}
+.print-page-compact .pgrid-day th{font-size:7.5px;line-height:1.1;padding:0;}
 .print-page-compact .pgrid-block{font-size:6.5px;}
 .print-page-compact .pgrid-label-h{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden;color:#111;font-weight:700;}
 #pdfArea{position:fixed;left:-20000px;top:0;width:194mm;background:#fff;color:#111;}
@@ -664,7 +669,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.13</span></footer>
+<footer class="app-version">Version <span id="app-version">1.14</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -5963,7 +5968,7 @@ function buildPrintPage(store, weekKey){
     html+="<table class='pgrid-axis'><thead><tr><th style='height:"+DAY_HEADER_MM+"mm'></th></tr></thead><tbody>";
     for(var mi=0; mi<slotCount; mi++){
       var slotStart=axisStart+mi*SLOT;
-      html+="<tr style='"+rowStyle+"' class='"+printLineClass(slotStart)+"'><td>"+(slotStart%60===0?fromMin(slotStart):"")+"</td></tr>";
+      html+="<tr style='"+rowStyle+"' class='"+printLineClass(slotStart)+"'><td>"+(slotStart%60===0?"<span class='ptime'>"+fromMin(slotStart)+"</span>":"")+"</td></tr>";
     }
     html+="</tbody></table>";
     dates.forEach(function(d, dayIdx){
@@ -6080,10 +6085,11 @@ function buildPrintPageCompact(store, weekKey){
   html+="<h3>"+escAttr(store.name)+"</h3>";
   if(!hasHours){ html+="<p class='pcompact-closed'>Fermé toute la semaine.</p></div>"; return html; }
   html+="<div class='pgrid-wrap'>";
-  html+="<table class='pgrid-axis'><thead><tr><th></th></tr></thead><tbody>";
+  var HEAD_MM=6; // same fixed header height on the axis and every day, so the rows line up
+  html+="<table class='pgrid-axis'><thead><tr><th style='height:"+HEAD_MM+"mm'></th></tr></thead><tbody>";
   for(var mi=0; mi<slotCount; mi++){
     var slotStart0=axisStart+mi*SLOT;
-    html+="<tr style='height:"+ROW_MM+"mm' class='"+printLineClass(slotStart0)+"'><td>"+fromMin(slotStart0)+"</td></tr>";
+    html+="<tr style='height:"+ROW_MM+"mm' class='"+printLineClass(slotStart0)+"'><td><span class='ptime'>"+fromMin(slotStart0)+"</span></td></tr>";
   }
   html+="</tbody></table>";
   dates.forEach(function(d, dayIdx){
@@ -6102,7 +6108,7 @@ function buildPrintPageCompact(store, weekKey){
     var hours=dayHoursList[dayIdx];
     var holiday=isHoliday(ds, store.id);
     var hoursLabel=hours?(hours.open+"–"+hours.close):"Fermé";
-    html+="<table class='pgrid-day pgrid-day-compact'><thead><tr><th colspan='"+laneCount+"'>"+DOW_SHORT[dayIdx]+" "+pad2(d.getDate())+"."+pad2(d.getMonth()+1)+"<br>"+(holiday?"Férié":hoursLabel)+"</th></tr></thead><tbody>";
+    html+="<table class='pgrid-day pgrid-day-compact'><thead><tr><th colspan='"+laneCount+"' style='height:"+HEAD_MM+"mm'>"+DOW_SHORT[dayIdx]+" "+pad2(d.getDate())+"."+pad2(d.getMonth()+1)+"<br>"+(holiday?"Férié":hoursLabel)+"</th></tr></thead><tbody>";
     var bufferStart = hours ? workStartMin(hours) : null;
     var bufferEnd = hours ? workEndMin(hours) : null;
     var lunchClosure=storeLunchClosure(store, ds);
