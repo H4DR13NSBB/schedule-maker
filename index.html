@@ -453,14 +453,13 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
 /* Arrivée / Départ: plain light grey, lighter than a closed store (a patterned fill gets rasterised
    cell by cell and blows the PDF up to tens of MB). */
 .print-page .pgrid-day td.slot-buffer{background:#f0f0f0;}
-/* Time lines across the whole grid, coloured blocks included: solid on the hour, dotted on the
-   half hour, so a shift's start/end can be read straight across from the time axis. */
-/* Drawn as shadows / backgrounds, never borders: a border adds height to some rows and not others,
-   which pushes the days and the time axis out of line. */
-.print-page .pgrid-day tr.hr-line td:not(.pgrid-block),.print-page .pgrid-axis tr.hr-line td{box-shadow:inset 0 1px 0 #777;}
-.print-page .pgrid-day tr.half-line td:not(.pgrid-block){background-image:linear-gradient(to right,#999 50%,transparent 50%);background-size:4px 1px;background-repeat:repeat-x;background-position:0 0;}
-.print-page .pgrid-hline{position:absolute;left:0;right:0;height:0;border-top:1px solid rgba(0,0,0,.45);pointer-events:none;}
-.print-page .pgrid-hline.half{border-top:1px dotted rgba(0,0,0,.35);}
+/* Time lines: one set of absolutely placed lines over the whole week (see printTimeLines), so
+   they are identical in every day and run straight across the coloured blocks. Being positioned,
+   they take no space and can't push rows out of line with the time axis. */
+.print-page .pgrid-wrap{position:relative;}
+.print-page .ptl{position:absolute;left:13mm;right:0;height:0;border-top:1px solid rgba(0,0,0,.38);z-index:2;pointer-events:none;}
+.print-page .ptl.half{border-top-color:rgba(0,0,0,.16);}
+.print-page .pgrid-label,.print-page .pgrid-label-h{z-index:3;}
 .print-page .pgrid-block{color:#111;font-weight:700;font-size:10px;line-height:1.15;border:none;box-shadow:inset 0 0 0 1px rgba(0,0,0,.4);box-sizing:border-box;padding:0;position:relative;}
 .print-page .pgrid-label{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;writing-mode:vertical-rl;transform:rotate(180deg);white-space:nowrap;overflow:hidden;}
 .print-page .plegend{width:60%;border-collapse:collapse;font-size:18px;}
@@ -669,7 +668,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.14</span></footer>
+<footer class="app-version">Version <span id="app-version">1.15</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -5900,14 +5899,13 @@ function openShiftModal(shiftId, weekKey){
 }
 
 /* ---------- 9. Print ---------- */
-// Row class for the time lines: a solid line where a row starts on the hour, dotted on the half hour.
-function printLineClass(slotStart){ return slotStart%60===0 ? "hr-line" : (slotStart%30===0 ? "half-line" : ""); }
-// The same lines drawn inside a coloured block (a rowspan cell), at each hour / half hour it covers.
-function printBlockLines(startMin, span, slot){
+// The grid's time lines, laid over the day columns: solid on the hour, light on the half hour.
+// Rows all have the same height (rowMM), so line k sits exactly at the top of row k.
+function printTimeLines(axisStart, slotCount, slot, headMM, rowMM){
   var out="";
-  for(var k=1;k<span;k++){
-    var m=startMin+k*slot;
-    if(m%30===0) out+="<div class='pgrid-hline"+(m%60===0?"":" half")+"' style='top:"+(k/span*100).toFixed(3)+"%'></div>";
+  for(var k=1;k<slotCount;k++){
+    var m=axisStart+k*slot;
+    if(m%30===0) out+="<div class='ptl"+(m%60===0?"":" half")+"' style='top:"+(headMM+k*rowMM).toFixed(3)+"mm'></div>";
   }
   return out;
 }
@@ -5955,7 +5953,8 @@ function buildPrintPage(store, weekKey){
   var remainingMM = USABLE_HEIGHT_MM - fixedMM - signRows*SIGN_ROW_MM;
   var rowMM = slotCount>0 ? remainingMM/slotCount : 3;
   rowMM = Math.max(MIN_ROW_MM, Math.min(MAX_ROW_MM, rowMM));
-  var rowStyle="height:"+rowMM.toFixed(2)+"mm";
+  rowMM=Math.round(rowMM*100)/100; // the exact value the rows and the time lines both use
+  var rowStyle="height:"+rowMM+"mm";
 
   var html="<div class='print-page'>";
   html+="<h2>"+escAttr(store.name)+"</h2>";
@@ -5968,7 +5967,7 @@ function buildPrintPage(store, weekKey){
     html+="<table class='pgrid-axis'><thead><tr><th style='height:"+DAY_HEADER_MM+"mm'></th></tr></thead><tbody>";
     for(var mi=0; mi<slotCount; mi++){
       var slotStart=axisStart+mi*SLOT;
-      html+="<tr style='"+rowStyle+"' class='"+printLineClass(slotStart)+"'><td>"+(slotStart%60===0?"<span class='ptime'>"+fromMin(slotStart)+"</span>":"")+"</td></tr>";
+      html+="<tr style='"+rowStyle+"'><td>"+(slotStart%60===0?"<span class='ptime'>"+fromMin(slotStart)+"</span>":"")+"</td></tr>";
     }
     html+="</tbody></table>";
     dates.forEach(function(d, dayIdx){
@@ -5998,7 +5997,7 @@ function buildPrintPage(store, weekKey){
       var lunchStart=lunchClosure?toMin(lunchClosure.start):null, lunchEnd=lunchClosure?toMin(lunchClosure.end):null;
       var openMin = hours ? toMin(hours.open) : null, closeMin = hours ? toMin(hours.close) : null;
       for(var row=0; row<slotCount; row++){
-        html+="<tr style='"+rowStyle+"' class='"+printLineClass(axisStart+row*SLOT)+"'>";
+        html+="<tr style='"+rowStyle+"'>";
         for(var lane=0; lane<laneCount; lane++){
           var shift=grid[lane][row];
           if(shift){
@@ -6007,7 +6006,7 @@ function buildPrintPage(store, weekKey){
             while(row+span<slotCount && grid[lane][row+span]===shift) span++;
             var emp=getEmployee(shift.employeeId);
             var label=emp?(emp.name||emp.initials):"?";
-            html+="<td class='pgrid-block' rowspan='"+span+"' style='background:"+(emp?emp.color:"#ccc")+"'>"+printBlockLines(axisStart+row*SLOT, span, SLOT)+"<div class='pgrid-label'>"+escAttr(label)+"</div></td>";
+            html+="<td class='pgrid-block' rowspan='"+span+"' style='background:"+(emp?emp.color:"#ccc")+"'>"+"<div class='pgrid-label'>"+escAttr(label)+"</div></td>";
           } else {
             var slotStart=axisStart+row*SLOT;
             var inLunch = lunchClosure && slotStart>=lunchStart && slotStart<lunchEnd;
@@ -6021,6 +6020,7 @@ function buildPrintPage(store, weekKey){
       }
       html+="</tbody></table>";
     });
+    html+=printTimeLines(axisStart, slotCount, SLOT, DAY_HEADER_MM, rowMM);
     html+="</div>";
   }
 
@@ -6089,7 +6089,7 @@ function buildPrintPageCompact(store, weekKey){
   html+="<table class='pgrid-axis'><thead><tr><th style='height:"+HEAD_MM+"mm'></th></tr></thead><tbody>";
   for(var mi=0; mi<slotCount; mi++){
     var slotStart0=axisStart+mi*SLOT;
-    html+="<tr style='height:"+ROW_MM+"mm' class='"+printLineClass(slotStart0)+"'><td><span class='ptime'>"+fromMin(slotStart0)+"</span></td></tr>";
+    html+="<tr style='height:"+ROW_MM+"mm'><td><span class='ptime'>"+fromMin(slotStart0)+"</span></td></tr>";
   }
   html+="</tbody></table>";
   dates.forEach(function(d, dayIdx){
@@ -6114,7 +6114,7 @@ function buildPrintPageCompact(store, weekKey){
     var lunchClosure=storeLunchClosure(store, ds);
     var lunchStart=lunchClosure?toMin(lunchClosure.start):null, lunchEnd=lunchClosure?toMin(lunchClosure.end):null;
     for(var row=0; row<slotCount; row++){
-      html+="<tr style='height:"+ROW_MM+"mm' class='"+printLineClass(axisStart+row*SLOT)+"'>";
+      html+="<tr style='height:"+ROW_MM+"mm'>";
       for(var lane=0; lane<laneCount; lane++){
         var shift=grid[lane][row];
         if(shift){
@@ -6123,7 +6123,7 @@ function buildPrintPageCompact(store, weekKey){
           while(row+span<slotCount && grid[lane][row+span]===shift) span++;
           var emp=getEmployee(shift.employeeId);
           var label=emp?(emp.initials||emp.name):"?";
-          html+="<td class='pgrid-block' rowspan='"+span+"' style='background:"+(emp?emp.color:"#ccc")+"'>"+printBlockLines(axisStart+row*SLOT, span, SLOT)+"<div class='pgrid-label-h'>"+escAttr(label)+"</div></td>";
+          html+="<td class='pgrid-block' rowspan='"+span+"' style='background:"+(emp?emp.color:"#ccc")+"'>"+"<div class='pgrid-label-h'>"+escAttr(label)+"</div></td>";
         } else {
           var slotStart=axisStart+row*SLOT;
           var inLunch = lunchClosure && slotStart>=lunchStart && slotStart<lunchEnd;
@@ -6135,6 +6135,7 @@ function buildPrintPageCompact(store, weekKey){
     }
     html+="</tbody></table>";
   });
+  html+=printTimeLines(axisStart, slotCount, SLOT, HEAD_MM, ROW_MM);
   html+="</div></div>";
   return html;
 }
