@@ -671,7 +671,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.18</span></footer>
+<footer class="app-version">Version <span id="app-version">1.19</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -4175,7 +4175,7 @@ function renderStoresCard(){
     saveState(); renderAll();
   });
 }
-function escAttr(s){ return String(s==null?"":s).replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;"); }
+function escAttr(s){ return String(s==null?"":s).replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/'/g,"&#39;").replace(/</g,"&lt;"); }
 /* Part-time targets/used hours (fte<1) land on messy decimals (e.g. 41h*0.6=24.6h) — round those
    to the nearest half hour for display so they read as clean, human-friendly numbers. Full-time
    figures are shown exactly since they're precise to begin with. */
@@ -4673,6 +4673,14 @@ function renderEmployeeProfile(empId){
     html+="<div class='field' style='flex:none;width:150px'><label>Vacances / an à 100% (j)</label><input type='number' id='ep-vacation' min='0' step='0.5' placeholder='p.ex. 25' value='"+(emp.vacationDaysPerYear!=null?emp.vacationDaysPerYear:"")+"'></div>";
     html+="</div>";
     if(emp.vacationDaysPerYear!=null) html+="<p class='hint' style='margin-top:-4px'>Droit annuel à "+Math.round((emp.fte||0)*100)+" % : "+(Math.round(emp.vacationDaysPerYear*(emp.fte||0)*2)/2)+" jour(s).</p>";
+    // Filled in by the employee in "Mes infos"; shown to the true admin only (not to store admins).
+    if(isTrueAdmin()){
+      html+="<h3>Coordonnées <span class='hint' style='font-weight:normal'>(l'employé(e) peut aussi les modifier dans « Mes infos »)</span></h3>";
+      html+="<div class='row' style='max-width:560px;flex-wrap:wrap'>";
+      html+="<div class='field'><label>Téléphone <a id='ep-phone-link'>Appeler</a></label><input type='tel' id='ep-phone' placeholder='Non renseigné' value='"+escAttr(emp.phone||"")+"'></div>";
+      html+="<div class='field'><label>E-mail <a id='ep-email-link'>Écrire</a></label><input type='email' id='ep-email' placeholder='Non renseigné' value='"+escAttr(emp.email||"")+"'></div>";
+      html+="</div>";
+    }
     var acct = ONLINE && currentProfile && hasAdminAccess() ? accountsByEmployee[emp.id] : null;
     // A store admin may only create/reset accounts for their own store's employees, and only as
     // plain "employee" accounts (never manager/admin, never the privilege checkbox) -- the edge
@@ -4835,6 +4843,17 @@ function renderEmployeeProfile(empId){
     document.getElementById("ep-color").addEventListener("click", function(){
       var otherColors=state.employees.filter(function(e){return e.id!==emp.id;}).map(function(e){return e.color;});
       openColorPicker(emp.color, function(c){ emp.color=c; saveState(); render(); }, otherColors);
+    });
+    if(isTrueAdmin()) ["phone","email"].forEach(function(f){
+      var inp=document.getElementById("ep-"+f), link=document.getElementById("ep-"+f+"-link");
+      function syncLink(){
+        var v=emp[f]||"";
+        link.style.display = v ? "" : "none";
+        link.href = f==="phone" ? "tel:"+v.replace(/[^\d+]/g,"") : "mailto:"+encodeURIComponent(v).replace(/%40/g,"@");
+      }
+      syncLink();
+      // no re-render: it would drop the focus when tabbing from one field to the next
+      inp.addEventListener("change", function(){ emp[f]=inp.value.trim(); saveState(); syncLink(); });
     });
     document.getElementById("ep-vacation").addEventListener("change", function(e){
       var v=e.target.value.trim();
