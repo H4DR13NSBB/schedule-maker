@@ -671,7 +671,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.16</span></footer>
+<footer class="app-version">Version <span id="app-version">1.17</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -1762,6 +1762,31 @@ function myStoreScope(){
   }
   return null;
 }
+// Same test as store_access_in_my_stores() in schema.sql: may this person work in one of my stores?
+function inMyStores(emp){
+  var acc=(emp && emp.storeAccess)||{};
+  return (currentProfile.store_ids||[]).some(function(id){ return acc[id]!=="no"; });
+}
+// The row as this user may send it. Anyone but the admin sees only part of the staff list, so their
+// list index is not the real position: keep the server's. And whoever may only change a few fields
+// of an employee sends the server's record with just those fields replaced -- otherwise defaults
+// filled in at load (migrateState) count as changes, and the database refuses the whole save.
+function writableEntry(e, old){
+  if(isTrueAdmin() || (e.table!=="stores" && e.table!=="employees")) return e;
+  var row=Object.assign({}, e.row);
+  if(old) row.position=old.row.position;
+  else row.position=Object.keys(serverRows).reduce(function(m,k){
+    return serverRows[k].table===e.table ? Math.max(m, serverRows[k].row.position+1) : m; }, 0);
+  if(e.table==="employees" && old && !(isStoreAdmin() && inMyStores(old.row.data))){
+    var fields=(isManager() ? ["absences"] : []).concat(row.id===currentProfile.employee_id ? ["phone","email"] : []);
+    var mine=row.data;
+    row.data=clone(old.row.data);
+    fields.forEach(function(f){
+      if(stableJSON(mine[f]||null)!==stableJSON(row.data[f]||null)) row.data[f]=clone(mine[f]);
+    });
+  }
+  return rowEntry(e.table, row);
+}
 // What this user may send (the database checks it again; this only avoids refused requests).
 function mayWrite(entry){
   if(!currentProfile) return false;
@@ -1777,10 +1802,12 @@ function mayWrite(entry){
     // then refused every shift added to it.
     if(entry.table==="weeks") return isStoreAdmin();
     // managers may add/change absences for their own employees; a store admin may change the whole
-    // record. state.employees for a manager only ever contains rows the "employees" read policy
-    // already scoped to their store, so anything present locally is fair game to push -- the
-    // server-side trigger rejects any other field change for a plain manager (not a store admin).
-    if(entry.table==="employees") return true;
+    // record and add new ones (writableEntry() limits what is sent). Someone merely hand-placed on a
+    // shift in their store is readable but not writable: sending that row fails the whole save.
+    if(entry.table==="employees"){
+      if(!serverRows["employees|"+entry.key]) return isStoreAdmin();
+      return entry.row.id===currentProfile.employee_id || inMyStores(entry.row.data);
+    }
   }
   if(currentProfile.role==="employee"){
     // "Mes infos": an employee may push their own employee row -- the server-side trigger rejects
@@ -1875,7 +1902,7 @@ function syncNow(){
   if(syncBusy){ syncAgain=true; return; }
   var local=stateToRows(state), upserts={}, deletes={}, sent=[];
   Object.keys(local).forEach(function(k){
-    var e=local[k], old=serverRows[k];
+    var old=serverRows[k], e=writableEntry(local[k], old);
     if(old && old.json===e.json) return;
     if(!mayWrite(e) || (old && !mayWrite(old))) return; // e.g. a manager's view of another shop
     (upserts[e.table]=upserts[e.table]||[]).push(e.row); sent.push(["set",k,e]);
@@ -4963,7 +4990,14 @@ function renderEmployeeProfile(empId){
     });
     el.querySelectorAll(".store-toggles button").forEach(function(btn){
       btn.addEventListener("click", function(){
+        var accessBefore=clone(emp.storeAccess);
         cycleStoreAccess(emp, btn.getAttribute("data-store"));
+        // Out of all their stores, the employee would be out of the store admin's reach: refused online.
+        if(isStoreAdmin() && !inMyStores(emp)){
+          emp.storeAccess=accessBefore;
+          alert("Seul l'administrateur peut retirer un employé de tous vos magasins.");
+          return;
+        }
         saveState(); render(); renderSchedule();
       });
     });
