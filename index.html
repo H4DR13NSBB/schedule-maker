@@ -66,6 +66,16 @@ input,select{font:inherit;}
 .btn-share:hover{color:#fff;filter:brightness(1.08);}
 .btn-share.shared,.btn-share.changed{color:#fff;}
 @media (prefers-color-scheme: dark){ .btn-share,.btn-share:hover,.btn-share.shared,.btn-share.changed{color:#0b1220;} .btn-share{background:#9ca3af;border-color:#9ca3af;} }
+.proposal-bar{margin:0 0 10px;}
+.proposal-item{margin:0 0 8px;padding:10px 12px;border:1px solid var(--warn);border-radius:var(--radius-sm);}
+.proposal-bar .proposal-item{background:var(--warn-soft);}
+.proposal-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px;}
+.proposal-changes{margin:6px 0 0;padding-left:18px;max-height:180px;overflow:auto;}
+.proposal-changes s{opacity:.65;}
+body.drafting .action-bar,body.drafting #btn-share,body.drafting #freeze-label{display:none!important;}
+body.drafting #store-tabs button:disabled{opacity:.45;cursor:default;}
+body.drafting #store-tabs button.active:disabled{opacity:1;}
+.shift-block.proposed{outline:3px solid var(--warn);outline-offset:-1px;z-index:1;}
 .unshared-notice{margin:0 0 10px;padding:8px 12px;border-radius:var(--radius-sm);background:var(--warn-soft);color:var(--warn);font-weight:600;}
 .btn-sm{padding:4px 10px;font-size:12.5px;border-radius:7px;}
 .btn:disabled{opacity:.5;cursor:default;transform:none;}
@@ -604,6 +614,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
       <label class="freeze-toggle store-admin-ok" id="freeze-label" title="Verrouille la semaine pour le magasin affiché : sa grille, la génération et les horaires fixes n'y changent plus. Les magasins imprimés sont verrouillés automatiquement ; décochez pour modifier."><input type="checkbox" id="chk-freeze"> <span id="freeze-label-text">🔒 Verrouiller la semaine</span></label>
       <div class="spacer"></div>
       <button class="btn btn-share store-admin-ok" id="btn-share" hidden>Partager</button>
+      <button class="btn" id="btn-propose" hidden title="Préparez un changement, même si la semaine est verrouillée, et envoyez-le à l'administrateur pour approbation.">Proposer une modification</button>
       <button class="btn btn-primary" id="btn-print-all">Imprimer les magasins</button>
     </div>
     <div class="action-bar store-admin-ok">
@@ -631,6 +642,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     </div>
     <div class="store-tabs" id="store-tabs"></div>
     <div class="summary-bar" id="summary-bar"></div>
+    <div class="proposal-bar" id="proposal-bar" hidden></div>
     <div class="unshared-notice" id="unshared-notice" hidden></div>
     <div class="layout">
       <div class="sidebar staff-only" id="sidebar"></div>
@@ -666,6 +678,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
   </section>
 
   <section id="view-leave" class="view">
+    <div class="card" id="card-proposals" hidden></div>
     <div class="card" id="card-leave"></div>
   </section>
 
@@ -681,7 +694,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.20</span></footer>
+<footer class="app-version">Version <span id="app-version">1.21</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -1900,7 +1913,8 @@ function updateLeaveTabDot(){
   if(!dot) return;
   var needsAttention = !!currentProfile && (currentProfile.role==="admin" || currentProfile.role==="manager") && (
     leaveRequests.some(function(r){ return r.status==="pending" || r.cancel_requested; }) ||
-    hourLogs.some(function(h){ return h.overtime && h.status==="pending"; })
+    hourLogs.some(function(h){ return h.overtime && h.status==="pending"; }) ||
+    (currentProfile.role==="admin" && proposals.some(function(p){ return p.status==="pending"; }))
   );
   dot.style.display = needsAttention ? "inline-block" : "none";
 }
@@ -1942,7 +1956,7 @@ function scheduleSync(){
 function syncNow(){
   if(!sb || !currentProfile) return;
   if(syncBusy){ syncAgain=true; return; }
-  var local=stateToRows(state), upserts={}, deletes={}, sent=[];
+  var local=stateToRows(officialState()), upserts={}, deletes={}, sent=[];
   Object.keys(local).forEach(function(k){
     var old=serverRows[k], e=writableEntry(local[k], old);
     if(old && old.json===e.json) return;
@@ -1997,7 +2011,7 @@ function setSyncStatus(st, detail){
 // Warn before closing the page while a change is not saved online yet.
 window.addEventListener("beforeunload", function(e){
   var st=document.getElementById("sync-status");
-  if(ONLINE && st && /pending|saving|error/.test(st.className)){ e.preventDefault(); e.returnValue=""; }
+  if((ONLINE && st && /pending|saving|error/.test(st.className)) || (draft && !draft.review && draftChanges().length)){ e.preventDefault(); e.returnValue=""; }
 });
 
 // Reads every table (1000 rows per request is Supabase's cap).
@@ -2043,6 +2057,10 @@ function onRemoteChange(p){
         if(document.getElementById("view-myhours") && document.getElementById("view-myhours").classList.contains("active")) renderMyHours();
       });
     }, 400);
+    return;
+  }
+  if(table==="schedule_proposals"){
+    loadProposals().then(refreshProposalViews);
     return;
   }
   if(table==="documents"){
@@ -2112,8 +2130,9 @@ function putRowInState(e){
     var wa=getWeek(r.week_key); wa.employeeAdjustments=wa.employeeAdjustments||{};
     wa.employeeAdjustments[r.employee_id]=clone(r.data);
   } else if(e.table==="shifts"){
-    var ws=getWeek(r.week_key); i=ws.shifts.findIndex(function(x){ return x.id===r.id; });
-    if(i>=0) ws.shifts[i]=clone(r.data); else ws.shifts.push(clone(r.data));
+    list = isDraftScope(r.week_key, r.store_id) ? draft.official : getWeek(r.week_key).shifts; // a draft keeps its own copy
+    i=list.findIndex(function(x){ return x.id===r.id; });
+    if(i>=0) list[i]=clone(r.data); else list.push(clone(r.data));
   }
 }
 function removeRowFromState(e){
@@ -2121,6 +2140,7 @@ function removeRowFromState(e){
   if(e.table==="stores" || e.table==="employees") state[e.table]=state[e.table].filter(function(x){ return x.id!==r.id; });
   else if(e.table==="weeks") delete state.weeks[r.week_key];
   else if(e.table==="week_adjustments"){ if(state.weeks[r.week_key]) delete (state.weeks[r.week_key].employeeAdjustments||{})[r.employee_id]; }
+  else if(e.table==="shifts" && isDraftScope(r.week_key, r.store_id)) draft.official=draft.official.filter(function(x){ return x.id!==r.id; });
   else if(e.table==="shifts"){ if(state.weeks[r.week_key]) state.weeks[r.week_key].shifts=state.weeks[r.week_key].shifts.filter(function(x){ return x.id!==r.id; }); }
 }
 // Redraw after a remote change, but not in the middle of a drag or while something is being typed.
@@ -2131,6 +2151,288 @@ function scheduleRemoteRender(){
     if(dragState || typing || document.querySelector(".modal-overlay")){ scheduleRemoteRender(); return; }
     renderAll();
   }, 400);
+}
+
+/* ---------- 2c. Proposed changes (manager → admin) ----------
+   A manager may propose a change to a week of their store, even a locked one. "Proposer une
+   modification" opens a draft: the grid is edited as usual, but on a copy -- `draft.official` keeps
+   the real shifts, and that is what gets saved online meanwhile (officialState()). Sending stores
+   only what differs, per person and day; approving puts just that into the current schedule, so
+   whatever else changed in the meantime is kept. The admin reviews a proposal the same way
+   (draft.review), read-only. Who may do what is enforced by schedule_proposals' rules in schema.sql. */
+var proposals=[], proposalsReady=false, proposalBusy=false;
+var draft=null; // {weekKey, storeId, original, official, review: proposal id or null, undo, redo}
+function loadProposals(){
+  if(!sb || !currentProfile || currentProfile.role==="employee") return Promise.resolve();
+  return sb.from("schedule_proposals").select("*").order("created_at",{ascending:false}).then(function(res){
+    if(res.error){ console.error("loadProposals failed", res.error); return; } // e.g. schema.sql not re-run yet: the feature stays hidden
+    proposals=res.data||[]; proposalsReady=true;
+    updateLeaveTabDot();
+  });
+}
+function refreshProposalViews(){
+  renderProposalBar();
+  if(document.getElementById("view-leave").classList.contains("active")) renderProposalsCard();
+}
+function getProposal(id){ return proposals.find(function(p){ return p.id===id; }); }
+function canDecideProposals(){ return isTrueAdmin() && !isAdminLight(); }
+function isDraftScope(weekKey, storeId){ return !!draft && draft.weekKey===weekKey && draft.storeId===storeId; }
+// May the grid of this store and week be edited right now? (a draft may, even on a locked week)
+function isEditLocked(weekKey, storeId){
+  if(draft) return !!draft.review || !isDraftScope(weekKey, storeId);
+  return isWeekStoreFrozen(weekKey, storeId);
+}
+function editLockedMessage(){
+  if(draft) return "Vous consultez une proposition : approuvez-la, refusez-la ou fermez-la avant de modifier le planning.";
+  if(isManager() && !isStoreAdmin() && !proposalsReady) return "Cette semaine est verrouillée pour ce magasin. Demandez à l'administrateur de la déverrouiller pour la modifier."; // no "Proposer" button to point to
+  if(isManager() && !isStoreAdmin()) return "Cette semaine est verrouillée pour ce magasin. Utilisez « Proposer une modification » en haut pour envoyer un changement à l'administrateur.";
+  return FROZEN_MSG;
+}
+function storeShifts(weekKey, storeId){ return getWeek(weekKey).shifts.filter(function(s){ return s.storeId===storeId; }); }
+function setStoreShifts(weekKey, storeId, list){
+  var w=getWeek(weekKey);
+  w.shifts=w.shifts.filter(function(s){ return s.storeId!==storeId; }).concat(list);
+}
+// The state as it really is, without the draft's changes.
+function officialState(){
+  if(!draft) return state;
+  var s=Object.assign({}, state), w=getWeek(draft.weekKey);
+  s.weeks=Object.assign({}, state.weeks);
+  s.weeks[draft.weekKey]=Object.assign({}, w, {shifts:w.shifts.filter(function(x){ return x.storeId!==draft.storeId; }).concat(draft.official)});
+  return s;
+}
+function shiftsByPersonDay(list){
+  var out={};
+  list.forEach(function(s){ var k=(s.employeeId||"")+"|"+s.date; (out[k]=out[k]||[]).push(s); });
+  Object.keys(out).forEach(function(k){ out[k].sort(function(a,b){ return toMin(a.start)-toMin(b.start); }); });
+  return out;
+}
+function shiftTimes(list){ return (list||[]).map(function(s){ return s.start+"–"+s.end; }).join(", "); }
+function diffShifts(before, after){
+  var b=shiftsByPersonDay(before), a=shiftsByPersonDay(after), out=[];
+  Object.keys(Object.assign({}, b, a)).forEach(function(k){
+    if(shiftTimes(b[k])===shiftTimes(a[k])) return;
+    var p=k.split("|");
+    out.push({employeeId:p[0], date:p[1],
+      before:(b[k]||[]).map(function(s){ return {start:s.start, end:s.end}; }),
+      after:(a[k]||[]).map(function(s){ return {id:s.id, start:s.start, end:s.end, locked:!!s.locked, note:s.note||""}; })});
+  });
+  return out;
+}
+function draftChanges(){ return draft ? diffShifts(draft.original, storeShifts(draft.weekKey, draft.storeId)) : []; }
+// Puts the changes into `list` (one store's shifts of the week). What was approved by hand counts as
+// placed by hand ("manual"), so the generator and the fixed patterns leave it alone.
+function applyProposalChanges(list, p){
+  var touched={}, known={}, used={};
+  p.changes.forEach(function(c){ if(!c.after.length || getEmployee(c.employeeId)) touched[c.employeeId+"|"+c.date]=true; });
+  list.forEach(function(s){ known[s.id]=true; });
+  var out=list.filter(function(s){ return !touched[(s.employeeId||"")+"|"+s.date]; });
+  out.forEach(function(s){ used[s.id]=true; });
+  var dates=weekDates(p.week_key).map(dateStr);
+  p.changes.forEach(function(c){
+    if(!getEmployee(c.employeeId) || dates.indexOf(c.date)<0) return;
+    c.after.forEach(function(s){
+      if(!/^\d\d:\d\d$/.test(s.start) || !/^\d\d:\d\d$/.test(s.end)) return;
+      var id = known[s.id] && !used[s.id] ? s.id : uid();
+      used[id]=true;
+      out.push({id:id, storeId:p.store_id, employeeId:c.employeeId, date:c.date, start:s.start, end:s.end, source:"manual", locked:!!s.locked, note:String(s.note||"")});
+    });
+  });
+  return out;
+}
+// Changes whose starting point is no longer what the manager saw (or whose employee is gone).
+function proposalConflicts(p){
+  var cur=shiftsByPersonDay(isDraftScope(p.week_key, p.store_id) ? draft.official : storeShifts(p.week_key, p.store_id));
+  return p.changes.filter(function(c){
+    var now=shiftTimes(cur[c.employeeId+"|"+c.date]);
+    return !getEmployee(c.employeeId) || (now!==shiftTimes(c.before) && now!==shiftTimes(c.after));
+  });
+}
+function beginDraft(weekKey, storeId, reviewed){
+  var cur=storeShifts(weekKey, storeId);
+  draft={weekKey:weekKey, storeId:storeId, original:clone(cur), official:clone(cur), review:reviewed?reviewed.id:null, undo:undoStack, redo:redoStack};
+  undoStack=[]; redoStack=[]; // « Annuler » only goes back over the draft's own changes
+  if(reviewed) setStoreShifts(weekKey, storeId, applyProposalChanges(clone(cur), reviewed));
+  lastSavedJSON=JSON.stringify(state);
+  updateUndoRedoButtons();
+  renderSchedule();
+}
+function endDraft(){
+  if(!draft) return;
+  var d=draft; draft=null;
+  setStoreShifts(d.weekKey, d.storeId, d.official);
+  undoStack=d.undo; redoStack=d.redo;
+  lastSavedJSON=JSON.stringify(state);
+  updateUndoRedoButtons();
+}
+// Runs `then` once no draft is open, asking first if that would lose changes.
+function leaveDraft(then){
+  function go(){ endDraft(); renderSchedule(); if(then) then(); }
+  if(!draft){ if(then) then(); return; }
+  if(draft.review || !draftChanges().length){ go(); return; }
+  askChoice("Proposition non envoyée", "Vos modifications n'ont pas encore été envoyées à l'administrateur.",
+    [{label:"Abandonner la proposition", value:"drop"}], go);
+}
+// Dialog with a free-text field; onOk(text).
+function askNote(title, text, label, okLabel, onOk){
+  var root=document.getElementById("modal-root");
+  root.innerHTML="<div class='modal-overlay'><div class='modal' style='width:440px'><h3>"+escAttr(title)+"</h3><p style='margin:0 0 12px'>"+escAttr(text)+"</p>"+
+    "<div class='field'><label for='an-note'>"+escAttr(label)+"</label><textarea id='an-note' rows='3' maxlength='1000' style='width:100%'></textarea></div>"+
+    "<div class='modal-actions'><div class='left'></div><div style='display:flex;gap:8px'><button class='btn' data-action='cancel'>Annuler</button><button class='btn btn-primary' data-action='ok'>"+escAttr(okLabel)+"</button></div></div></div></div>";
+  root.querySelector("[data-action=cancel]").addEventListener("click", function(){ root.innerHTML=""; });
+  root.querySelector("[data-action=ok]").addEventListener("click", function(){
+    var v=document.getElementById("an-note").value.trim(); root.innerHTML=""; onOk(v);
+  });
+  document.getElementById("an-note").focus();
+}
+// One request at a time, so a double click can't send or decide twice.
+function proposalRequest(request, onDone){
+  if(proposalBusy) return;
+  proposalBusy=true;
+  request.then(function(res){
+    proposalBusy=false;
+    if(res.error){ alert("Erreur : "+res.error.message); return; }
+    onDone(res.data);
+  }, function(err){ proposalBusy=false; alert("Erreur : "+(err && err.message || err)); });
+}
+function sendProposal(){
+  var d=draft, changes=draftChanges();
+  if(!d || !changes.length) return;
+  askNote("Envoyer la proposition", changes.length+" modification(s) seront envoyées à l'administrateur. Le planning ne change qu'après son approbation.",
+    "Message pour l'administrateur (facultatif)", "Envoyer", function(note){
+      proposalRequest(sb.from("schedule_proposals").insert({week_key:d.weekKey, store_id:d.storeId, changes:changes, note:note}), function(){
+        if(draft===d) endDraft();
+        renderSchedule();
+        loadProposals().then(refreshProposalViews);
+      });
+    });
+}
+function reviewProposal(p){
+  leaveDraft(function(){
+    if(!getStore(p.store_id)){ alert("Ce magasin n'existe plus."); return; }
+    state.ui.currentWeekKey=p.week_key; state.ui.currentStoreId=p.store_id;
+    saveState();
+    switchTab("schedule");
+    renderSchedule(); // brings the week up to date before it is copied
+    beginDraft(p.week_key, p.store_id, p);
+  });
+}
+function decideProposal(p, status, decisionNote, onDone){
+  // "pending" is part of the condition: if someone else decided or withdrew it first, nothing happens
+  proposalRequest(sb.from("schedule_proposals").update({status:status, decision_note:decisionNote||""}).eq("id", p.id).eq("status", "pending").select("id"), function(rows){
+    if(!rows || !rows.length) alert("Cette proposition a déjà été traitée ou retirée.");
+    else if(onDone) onDone();
+    if(draft && draft.review===p.id) endDraft();
+    renderSchedule();
+    loadProposals().then(refreshProposalViews);
+  });
+}
+function approveProposal(p){
+  var store=getStore(p.store_id);
+  if(!store){ alert("Ce magasin n'existe plus."); return; }
+  function go(){
+    decideProposal(p, "approved", "", function(){
+      endDraft();
+      var wasShared=weekShareStatus(p.week_key, [store])==="shared";
+      setStoreShifts(p.week_key, p.store_id, applyProposalChanges(storeShifts(p.week_key, p.store_id), p));
+      if(wasShared) shareWeek(p.week_key, [store]); // approving also validates it for the team
+      saveState();
+    });
+  }
+  var conflicts=proposalConflicts(p);
+  if(!conflicts.length){ go(); return; }
+  askChoice("Planning modifié entre-temps", "Depuis l'envoi de cette proposition, le planning a changé pour :<br>"+
+    conflicts.map(function(c){ return "• "+escAttr(changeWho(c)); }).join("<br>")+"<br>Approuver remplace ces horaires par ceux de la proposition.",
+    [{label:"Approuver quand même", value:"ok"}], go);
+}
+function rejectProposal(p){
+  askNote("Refuser la proposition", "Le planning reste tel quel.", "Raison (facultatif, visible par le gérant)", "Refuser", function(note){ decideProposal(p, "rejected", note); });
+}
+function withdrawProposal(p){
+  askChoice("Retirer la proposition", "L'administrateur ne la verra plus.", [{label:"Retirer la proposition", value:"ok"}], function(){
+    proposalRequest(sb.from("schedule_proposals").delete().eq("id", p.id).eq("status", "pending"), function(){
+      if(draft && draft.review===p.id){ endDraft(); renderSchedule(); }
+      loadProposals().then(refreshProposalViews);
+    });
+  });
+}
+function changeWho(c){
+  var e=getEmployee(c.employeeId), d=parseDateStr(c.date);
+  return DOW_LABELS[dowFromDate(d)]+" "+pad2(d.getDate())+"."+pad2(d.getMonth()+1)+" · "+(e?e.name:"Employé supprimé");
+}
+function changesHtml(changes){
+  return "<ul class='proposal-changes'>"+changes.slice().sort(function(a,b){ var x=a.date+changeWho(a), y=b.date+changeWho(b); return x<y?-1:x>y?1:0; }).map(function(c){
+    return "<li><strong>"+escAttr(changeWho(c))+"</strong> : "+(c.before.length?"<s>"+escAttr(shiftTimes(c.before))+"</s>":"pas de créneau")+
+      " → "+(c.after.length?escAttr(shiftTimes(c.after)):"retiré")+"</li>";
+  }).join("")+"</ul>";
+}
+function proposalButtons(p, inReview){
+  var h="";
+  if(p.status==="pending"){
+    if(!inReview) h+="<button class='btn btn-sm' data-action='proposal-view'>Voir dans le planning</button> ";
+    if(canDecideProposals()) h+="<button class='btn btn-sm btn-primary' data-action='proposal-approve'>Approuver</button> <button class='btn btn-sm btn-danger' data-action='proposal-reject'>Refuser</button> ";
+    if(p.created_by===currentProfile.user_id) h+="<button class='btn btn-sm btn-danger' data-action='proposal-withdraw'>Retirer</button> ";
+  }
+  return h;
+}
+function proposalHtml(p, inReview){
+  var store=getStore(p.store_id);
+  return "<div class='proposal-item' data-proposal='"+escAttr(p.id)+"'><div class='proposal-head'><strong>"+escAttr(store?store.name:"?")+" · "+weekDisplay(p.week_key)+"</strong>"+
+    "<span>"+escAttr(p.author_name||"")+"</span>"+submittedTag(p.created_at)+
+    "<span class='leave-status "+p.status+"'>"+LEAVE_STATUS_LABELS[p.status]+"</span><span class='spacer'></span><span>"+proposalButtons(p, inReview)+
+    (inReview?"<button class='btn btn-sm' data-action='proposal-close'>Fermer</button>":"")+"</span></div>"+
+    (p.note?"<div>« "+escAttr(p.note)+" »</div>":"")+
+    (p.decision_note?"<div><strong>Réponse :</strong> "+escAttr(p.decision_note)+"</div>":"")+
+    changesHtml(p.changes)+"</div>";
+}
+function wireProposals(el){
+  el.querySelectorAll("[data-proposal]").forEach(function(item){
+    var p=getProposal(item.getAttribute("data-proposal"));
+    function on(action, fn){ var b=item.querySelector("[data-action="+action+"]"); if(b) b.addEventListener("click", function(){ fn(p); }); }
+    on("proposal-view", reviewProposal); on("proposal-approve", approveProposal);
+    on("proposal-reject", rejectProposal); on("proposal-withdraw", withdrawProposal);
+    on("proposal-close", function(){ leaveDraft(); });
+  });
+}
+// Above the grid: the draft being written, the proposal being reviewed, or those about this week.
+// (managers have no "Demandes" tab: they see the decision here, for a week)
+function renderProposalBar(){
+  var el=document.getElementById("proposal-bar"), wk=state.ui.currentWeekKey, storeId=state.ui.currentStoreId;
+  document.body.classList.toggle("drafting", !!draft);
+  // the draft is about one store and one week, and must not be printed as if it were the schedule
+  document.querySelectorAll("#store-tabs button,#btn-prev-week,#btn-next-week,#btn-today,#btn-print-all").forEach(function(b){ b.disabled=!!draft; });
+  document.getElementById("btn-propose").hidden = !(proposalsReady && !draft && isManager() && managerStoreIds().indexOf(storeId)>=0 && !isWeekHiddenForMe(wk, storeId));
+  var html="";
+  if(draft && draft.review){
+    var p=getProposal(draft.review);
+    html = p ? proposalHtml(p, true) : "<div class='proposal-item' data-proposal=''><div class='proposal-head'><span>Cette proposition a été retirée.</span><span class='spacer'></span><button class='btn btn-sm' data-action='proposal-close'>Fermer</button></div></div>";
+  } else if(draft){
+    var changes=draftChanges(), store=getStore(draft.storeId);
+    html="<div class='proposal-item'><div class='proposal-head'><strong>Proposition de modification · "+escAttr(store?store.name:"?")+" · "+weekDisplay(draft.weekKey)+"</strong><span class='spacer'></span>"+
+      "<button class='btn btn-sm' id='proposal-drop'>Abandonner</button><button class='btn btn-sm btn-primary' id='proposal-send'"+(changes.length?"":" disabled")+">Envoyer à l'administrateur</button></div>"+
+      "<div>Modifiez la grille comme d'habitude. Le planning ne change pas tant que l'administrateur n'a pas approuvé.</div>"+(changes.length?changesHtml(changes):"")+"</div>";
+  } else if(proposalsReady){
+    var recent=new Date(Date.now()-7*86400000).toISOString();
+    html=proposals.filter(function(p){
+      return p.week_key===wk && p.store_id===storeId && (p.status==="pending" || (isManager() && p.decided_at && new Date(p.decided_at).toISOString()>recent));
+    }).map(function(p){ return proposalHtml(p, false); }).join("");
+  }
+  el.hidden=!html; el.innerHTML=html;
+  wireProposals(el);
+  var drop=document.getElementById("proposal-drop"), send=document.getElementById("proposal-send");
+  if(drop) drop.addEventListener("click", function(){ leaveDraft(); });
+  if(send) send.addEventListener("click", sendProposal);
+}
+// "Demandes" tab: every proposal, those waiting for a decision first.
+function renderProposalsCard(){
+  var el=document.getElementById("card-proposals");
+  el.hidden=!proposals.length;
+  if(el.hidden){ el.innerHTML=""; return; }
+  var pending=proposals.filter(function(p){ return p.status==="pending"; }), done=proposals.filter(function(p){ return p.status!=="pending"; });
+  el.innerHTML="<h2>Modifications de planning proposées</h2>"+
+    (pending.length ? pending.map(function(p){ return proposalHtml(p, false); }).join("") : "<p class='empty-note'>Aucune proposition en attente.</p>")+
+    (done.length ? "<details style='margin-top:14px'><summary class='setup-group-title'>Propositions traitées ("+done.length+")</summary>"+done.map(function(p){ return proposalHtml(p, false); }).join("")+"</details>" : "");
+  wireProposals(el);
 }
 
 /* Sign-in and start-up */
@@ -2185,7 +2487,7 @@ function bootOnline(user){
     if(res.error) throw res.error;
     if(!res.data){ sb.auth.signOut(); showLoginScreen("Ce compte n'a pas encore de profil. Contactez l'administrateur."); return; }
     currentProfile=res.data;
-    return Promise.all([refreshServerRows(), loadAccounts(), loadLeaveRequests(), loadHourLogs(), loadContacts()]).then(function(results){
+    return Promise.all([refreshServerRows(), loadAccounts(), loadLeaveRequests(), loadHourLogs(), loadContacts(), loadProposals()]).then(function(results){
       var rows=results[0];
       var empty=!Object.keys(rows).some(function(k){ return rows[k].table==="stores" || rows[k].table==="employees"; });
       var local=null;
@@ -5145,9 +5447,9 @@ var dragState=null;
 var gridAxisStart=null;
 
 function renderSchedule(){
-  materializeFixedPatterns(state.ui.currentWeekKey);
+  if(!draft) materializeFixedPatterns(state.ui.currentWeekKey); // a draft only holds what was changed by hand
   refreshCarryOvers();
-  if(getWeek(state.ui.currentWeekKey).needsRebalance && !isWeekFrozenFor(state.ui.currentWeekKey, null) && !isWeekHiddenForMe(state.ui.currentWeekKey)) keepFrozenStores(state.ui.currentWeekKey, function(){ generateDraft(state.ui.currentWeekKey, true); }); // keeps existing shifts, tops people back up
+  if(!draft && getWeek(state.ui.currentWeekKey).needsRebalance && !isWeekFrozenFor(state.ui.currentWeekKey, null) && !isWeekHiddenForMe(state.ui.currentWeekKey)) keepFrozenStores(state.ui.currentWeekKey, function(){ generateDraft(state.ui.currentWeekKey, true); }); // keeps existing shifts, tops people back up
   renderWeekLabel();
   renderStoreTabs();
   updatePrintButtonLabel();
@@ -5158,6 +5460,7 @@ function renderSchedule(){
   renderSidebar(validation);
   renderEmployeeAgenda(state.ui.currentWeekKey);
   renderGrid(validation);
+  renderProposalBar();
 }
 function updateMonthButtonLabel(){
   var ym=weekMonth(state.ui.currentWeekKey);
@@ -5171,7 +5474,7 @@ function renderWeekLabel(){
   document.getElementById("freeze-label").classList.toggle("on", frozen);
   document.getElementById("freeze-label-text").textContent = frozen ? "🔓 Déverrouiller la semaine" : "🔒 Verrouiller la semaine";
   var gs=document.querySelector("#view-schedule .grid-scroll");
-  if(gs) gs.classList.toggle("frozen", frozen);
+  if(gs) gs.classList.toggle("frozen", isEditLocked(state.ui.currentWeekKey, state.ui.currentStoreId));
   var dates=weekDates(state.ui.currentWeekKey);
   document.getElementById("week-label").textContent =
     weekDisplay(state.ui.currentWeekKey)+" - "+pad2(dates[0].getDate())+"."+pad2(dates[0].getMonth()+1)+"-"+pad2(dates[6].getDate())+"."+pad2(dates[6].getMonth()+1);
@@ -5514,6 +5817,8 @@ function renderGrid(validation){
 
   var week=getWeek(weekKey);
   var coverage=validation.coverage[store.id]||{};
+  var proposed={}; // person + day changed by the draft / proposal on screen
+  draftChanges().forEach(function(c){ proposed[c.employeeId+"|"+c.date]=true; });
 
   dates.forEach(function(d, dayIdx){
     var ds=dateStr(d);
@@ -5579,7 +5884,7 @@ function renderGrid(validation){
       var height=((toMin(s.end)-toMin(s.start))/30)*ROW_MIN;
       var block=document.createElement("div");
       var notMine = currentProfile && currentProfile.role==="employee" && s.employeeId!==currentProfile.employee_id;
-      block.className="shift-block"+(s.source==="fixed"?" fixed":"")+(validation.conflictShiftIds[s.id]?" conflict":"")+(notMine?" not-mine":"");
+      block.className="shift-block"+(s.source==="fixed"?" fixed":"")+(validation.conflictShiftIds[s.id]?" conflict":"")+(notMine?" not-mine":"")+(proposed[(s.employeeId||"")+"|"+s.date]?" proposed":"");
       block.style.top=top+"px"; block.style.height=Math.max(height,8)+"px";
       block.style.left="calc("+(p.lane*laneWidthPct)+"% + 2px)"; block.style.width="calc("+laneWidthPct+"% - 4px)";
       block.style.background = emp ? emp.color : "#999";
@@ -5593,7 +5898,7 @@ function renderGrid(validation){
       attachBlockDrag(block, s, store.id, ds, body);
       block.addEventListener("click", function(ev){
         if(ev.__dragged) return;
-        if(isWeekStoreFrozen(weekKey, store.id)){ alert(FROZEN_MSG); return; }
+        if(isEditLocked(weekKey, store.id)){ alert(editLockedMessage()); return; }
         openShiftModal(s.id, weekKey);
       });
       body.appendChild(block);
@@ -5641,7 +5946,7 @@ function attachEmployeeDrop(body, storeId, ds, axisStart, hours, weekKey){
     e.preventDefault();
     var empId=draggedEmployeeId; draggedEmployeeId=null;
     if(!empId) return;
-    if(isWeekStoreFrozen(weekKey, storeId)){ alert(FROZEN_MSG); return; }
+    if(isEditLocked(weekKey, storeId)){ alert(editLockedMessage()); return; }
     if(isWeekHiddenForMe(weekKey, storeId)) return; // not shared yet
     var dropEmp=getEmployee(empId);
     if(isMandatorilyBlocked(empId, ds)){
@@ -5685,7 +5990,7 @@ function attachEmployeeDrop(body, storeId, ds, axisStart, hours, weekKey){
 
 function startDrag(e, ctx){
   var weekKey=state.ui.currentWeekKey;
-  if(isWeekStoreFrozen(weekKey, ctx.storeId) || isWeekHiddenForMe(weekKey, ctx.storeId)) return; // frozen (or not shared yet): no moving, resizing or drawing
+  if(isEditLocked(weekKey, ctx.storeId) || isWeekHiddenForMe(weekKey, ctx.storeId)) return; // frozen (or not shared yet): no moving, resizing or drawing
   var week=getWeek(weekKey);
   var shift = ctx.shiftId ? week.shifts.find(function(s){return s.id===ctx.shiftId;}) : null;
   dragState={
@@ -5940,7 +6245,7 @@ function openShiftModal(shiftId, weekKey){
   // 2-piece case, edit them together as one "whole day + break" span instead of just the one piece
   // that happened to be clicked — otherwise (a single piece, or an unusual 3+ piece day) edit just
   // the clicked shift on its own, same as before.
-  var siblings=week.shifts.filter(function(s){ return s.employeeId===shift.employeeId && s.date===shift.date; }).sort(function(a,b){ return toMin(a.start)-toMin(b.start); });
+  var siblings=week.shifts.filter(function(s){ return s.employeeId===shift.employeeId && s.date===shift.date && (!draft || s.storeId===draft.storeId); }).sort(function(a,b){ return toMin(a.start)-toMin(b.start); });
   var mergeWhole=siblings.length===2;
   var dayShifts=mergeWhole?siblings:[shift];
   var dayStart=dayShifts[0].start, dayEnd=dayShifts[dayShifts.length-1].end;
@@ -6518,7 +6823,7 @@ function renderLeaveTab(){
   var el=document.getElementById("card-leave");
   if(!currentProfile) return;
   if(currentProfile.role==="employee") renderLeaveTabEmployee(el);
-  else renderLeaveTabStaff(el);
+  else { renderProposalsCard(); renderLeaveTabStaff(el); }
 }
 // Admin and manager both decide (a manager's fetch is already scoped to their own store by the
 // database's row rules, same as the employee list). Requests whose last day is already past are
@@ -7273,6 +7578,7 @@ function downloadStoreZip(storeId, storeName, list){
 function renderAll(){ renderSetup(); renderSchedule(); renderData(); if(currentProfile && currentProfile.employee_id && currentProfile.role!=="employee") renderMyPage(); }
 
 function switchTab(tab){
+  if(draft && tab!=="schedule"){ leaveDraft(function(){ switchTab(tab); }); return; }
   document.querySelectorAll(".tab-btn").forEach(function(b){ b.classList.toggle("active", b.getAttribute("data-tab")===tab); });
   document.getElementById("view-setup").classList.toggle("active", tab==="setup");
   document.getElementById("view-schedule").classList.toggle("active", tab==="schedule");
@@ -7454,7 +7760,7 @@ var ADMIN_LIGHT_SAFE=".tab-btn,.store-tab-btn,.nav-item,.nav-toggle,#btn-prev-we
   "#mp-prev,#mp-next,#mh-prev,#mh-next,#mh-today,#btn-data-prev,#btn-data-next,#btn-data-year,#data-month,"+
   "#lf-emp,#lf-type,#lf-status,#lf-reset,[data-action=back],[data-action=edit-emp],[data-action=profile],"+
   "[data-action=cancel],[data-action=toggle-archived],#btn-print-all,#btn-files-menu,#btn-export,#btn-export-params,#btn-logout,"+
-  "#print-close-overlay,.modal-overlay[data-light-safe],[data-action=doc-download],#ep-phone-link,#ep-email-link";
+  "#print-close-overlay,[data-action=proposal-view],[data-action=proposal-close],.modal-overlay[data-light-safe],[data-action=doc-download],#ep-phone-link,#ep-email-link";
 function adminLightBlock(){ alert("Mode consultation (admin léger) : vous voyez tout, mais vous ne pouvez rien modifier ici."); }
 function setupAdminLightGuard(){
   document.addEventListener("click", function(e){
@@ -7589,6 +7895,9 @@ function startApp(){
       savePrintPDF(stores, mode || "full");
     });
   });
+  document.getElementById("btn-propose").addEventListener("click", function(){
+    if(!draft) beginDraft(state.ui.currentWeekKey, state.ui.currentStoreId);
+  });
   document.getElementById("btn-share").addEventListener("click", function(){
     var wk=state.ui.currentWeekKey, stores=currentManagedStores();
     if(!stores.length) return;
@@ -7619,10 +7928,10 @@ function startApp(){
     dataPeriod.month = dataPeriod.month<0 ? dataPeriod.lastMonth : -1;
     renderData();
   });
-  document.getElementById("btn-export").addEventListener("click", exportJSON);
+  document.getElementById("btn-export").addEventListener("click", function(){ leaveDraft(exportJSON); });
   document.getElementById("btn-export-params").addEventListener("click", exportParametersJSON);
-  document.getElementById("btn-clear-all").addEventListener("click", clearAllData);
-  document.getElementById("btn-import").addEventListener("click", function(){ document.getElementById("file-import").click(); });
+  document.getElementById("btn-clear-all").addEventListener("click", function(){ leaveDraft(clearAllData); });
+  document.getElementById("btn-import").addEventListener("click", function(){ leaveDraft(function(){ document.getElementById("file-import").click(); }); });
   document.getElementById("file-import").addEventListener("change", function(e){
     if(e.target.files[0]) importJSON(e.target.files[0]);
     e.target.value="";
