@@ -374,8 +374,13 @@ body.role-manager:not(.is-store-admin) .store-admin-ok,body.role-employee .store
 body.role-manager:not(.is-store-admin) #tab-leave-btn{display:none!important;}
 body:not(.has-employee-link) .mypage-only,body.role-employee .mypage-only{display:none!important;}
 body:not(.has-employee-link) .myinfo-only{display:none!important;}
+/* A manager's own requests. Shown even without a linked employee record (the tab then says so);
+   an employee's "Demandes" tab already is this. */
+body.role-employee .myleave-only,body.role-admin:not(.has-employee-link) .myleave-only{display:none!important;}
 body:not(.is-flex-employee) .flex-hours-only{display:none!important;}
-.leave-status{padding:2px 7px;border-radius:999px;font-size:11.5px;font-weight:600;}
+td.note-col{max-width:220px;overflow-wrap:anywhere;} /* long notes wrap, so the status keeps its line */
+td.status-col{white-space:nowrap;}
+.leave-status{white-space:nowrap;padding:2px 7px;border-radius:999px;font-size:11.5px;font-weight:600;}
 .leave-status.pending{background:color-mix(in srgb, orange 20%, transparent);color:orange;}
 .leave-status.approved{background:color-mix(in srgb, var(--ok) 20%, transparent);color:var(--ok);}
 .leave-status.rejected{background:color-mix(in srgb, var(--danger) 20%, transparent);color:var(--danger);}
@@ -524,6 +529,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
   <div class="tabs">
     <button class="tab-btn" data-tab="schedule">Planning</button>
     <button class="tab-btn mypage-only" data-tab="mypage" id="tab-mypage-btn">Ma page</button>
+    <button class="tab-btn online-only myleave-only" data-tab="myleave" id="tab-myleave-btn">Mes demandes</button>
     <button class="tab-btn myinfo-only" data-tab="myinfo" id="tab-myinfo-btn">Mes infos</button>
     <button class="tab-btn staff-only" data-tab="setup">Configuration</button>
     <button class="tab-btn store-admin-ok" data-tab="data">Analyse</button>
@@ -655,6 +661,10 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-myinfo"></div>
   </section>
 
+  <section id="view-myleave" class="view">
+    <div class="card" id="card-myleave"></div>
+  </section>
+
   <section id="view-leave" class="view">
     <div class="card" id="card-leave"></div>
   </section>
@@ -671,7 +681,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.19</span></footer>
+<footer class="app-version">Version <span id="app-version">1.20</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -898,8 +908,6 @@ function migrateState(raw){
       if(c.maxWorkDays===undefined) c.maxWorkDays = emp.maxWorkDaysOverride!=null ? emp.maxWorkDaysOverride : null;
     });
     if(emp.vacationDaysPerYear===undefined) emp.vacationDaysPerYear=null;
-    if(emp.phone==null) emp.phone="";
-    if(emp.email==null) emp.email="";
     if(!Array.isArray(emp.yearCarryOvers)) emp.yearCarryOvers=[];
     if(!Array.isArray(emp.balanceCancels)) emp.balanceCancels=[]; // « Annuler les heures »: {id, weekKey, date, minutes, note}
     syncCurrentContract(emp);
@@ -1778,7 +1786,7 @@ function writableEntry(e, old){
   else row.position=Object.keys(serverRows).reduce(function(m,k){
     return serverRows[k].table===e.table ? Math.max(m, serverRows[k].row.position+1) : m; }, 0);
   if(e.table==="employees" && old && !(isStoreAdmin() && inMyStores(old.row.data))){
-    var fields=(isManager() ? ["absences"] : []).concat(row.id===currentProfile.employee_id ? ["phone","email"] : []);
+    var fields=isManager() ? ["absences"] : [];
     var mine=row.data;
     row.data=clone(old.row.data);
     fields.forEach(function(f){
@@ -1806,13 +1814,8 @@ function mayWrite(entry){
     // shift in their store is readable but not writable: sending that row fails the whole save.
     if(entry.table==="employees"){
       if(!serverRows["employees|"+entry.key]) return isStoreAdmin();
-      return entry.row.id===currentProfile.employee_id || inMyStores(entry.row.data);
+      return inMyStores(entry.row.data);
     }
-  }
-  if(currentProfile.role==="employee"){
-    // "Mes infos": an employee may push their own employee row -- the server-side trigger rejects
-    // anything but a phone/email change (see employee_may_only_touch_contact() in schema.sql).
-    if(entry.table==="employees") return entry.row.id===currentProfile.employee_id;
   }
   return false;
 }
@@ -1826,6 +1829,45 @@ function loadAccounts(){
     (res.data||[]).forEach(function(p){ accountsByUserId[p.user_id]=p; if(p.employee_id) accountsByEmployee[p.employee_id]=p; });
   });
 }
+// Phone / e-mail live in their own table, never in state.employees: managers and colleagues receive
+// the employee records. The database only returns the admin every row, and anyone else their own.
+var contacts={}, contactsReady=false; // employee_id → {phone, email}; not ready: table missing or unreachable
+function loadContacts(){
+  if(!sb || !currentProfile) return Promise.resolve();
+  return sb.from("employee_contacts").select("employee_id,phone,email").then(function(res){
+    contactsReady=!res.error;
+    if(res.error){ console.error("loadContacts failed", res.error); return; }
+    contacts={};
+    (res.data||[]).forEach(function(c){ contacts[c.employee_id]={phone:c.phone, email:c.email}; });
+  });
+}
+function contactOf(empId){ return contacts[empId] || {phone:"", email:""}; }
+// Wires the phone / e-mail inputs (ids prefix+"phone", prefix+"email"); afterChange redraws links.
+function bindContactInputs(empId, prefix, afterChange){
+  ["phone","email"].forEach(function(f){
+    var inp=document.getElementById(prefix+f);
+    if(!inp) return;
+    inp.disabled=!contactsReady;
+    inp.readOnly=isAdminLight();
+    inp.addEventListener("change", function(){
+      if(isAdminLight()) return;
+      var before=contactOf(empId), next={phone:before.phone, email:before.email};
+      next[f]=inp.value.trim();
+      if(next[f]===before[f]) return;
+      contacts[empId]=next;
+      if(afterChange) afterChange();
+      setSyncStatus("saving");
+      var change={employee_id:empId}; change[f]=next[f]; // only this field: the other may have changed elsewhere
+      sb.from("employee_contacts").upsert(change).then(function(res){ if(res.error) throw res.error; }).catch(function(err){
+        contacts[empId]=Object.assign({}, contactOf(empId)); contacts[empId][f]=before[f];
+        inp.value=before[f];
+        if(afterChange) afterChange();
+        alert("Coordonnées non enregistrées : "+(err && err.message || err));
+      }).then(syncNow); // sends anything else still waiting, and shows the right status
+    });
+  });
+}
+var CONTACTS_UNAVAILABLE="<p class='hint'>Coordonnées momentanément indisponibles. Rechargez la page dans quelques minutes.</p>";
 // Leave requests (vacances / congé / indisponibilité / maladie): the database's row rules already
 // scope what comes back -- an employee's own, a manager's own store(s), or everything for the admin.
 var leaveRequests=[];
@@ -1986,7 +2028,10 @@ function onRemoteChange(p){
   if(table==="leave_requests"){
     clearTimeout(leaveRefreshTimer);
     leaveRefreshTimer=setTimeout(function(){
-      loadLeaveRequests().then(function(){ if(document.getElementById("view-leave").classList.contains("active")) renderLeaveTab(); });
+      loadLeaveRequests().then(function(){
+        if(document.getElementById("view-leave").classList.contains("active")) renderLeaveTab();
+        if(document.getElementById("view-myleave").classList.contains("active")) renderMyLeave();
+      });
     }, 400);
     return;
   }
@@ -2002,6 +2047,12 @@ function onRemoteChange(p){
   }
   if(table==="documents"){
     loadDocuments().then(function(){ if(document.getElementById("view-documents").classList.contains("active")) renderDocuments(); });
+    return;
+  }
+  if(table==="employee_contacts"){
+    if(p.eventType==="DELETE") delete contacts[(p.old||{}).employee_id];
+    else contacts[p.new.employee_id]={phone:p.new.phone, email:p.new.email};
+    scheduleRemoteRender();
     return;
   }
   if(!TABLE_COLUMNS[table]) return;
@@ -2134,7 +2185,7 @@ function bootOnline(user){
     if(res.error) throw res.error;
     if(!res.data){ sb.auth.signOut(); showLoginScreen("Ce compte n'a pas encore de profil. Contactez l'administrateur."); return; }
     currentProfile=res.data;
-    return Promise.all([refreshServerRows(), loadAccounts(), loadLeaveRequests(), loadHourLogs()]).then(function(results){
+    return Promise.all([refreshServerRows(), loadAccounts(), loadLeaveRequests(), loadHourLogs(), loadContacts()]).then(function(results){
       var rows=results[0];
       var empty=!Object.keys(rows).some(function(k){ return rows[k].table==="stores" || rows[k].table==="employees"; });
       var local=null;
@@ -4676,9 +4727,10 @@ function renderEmployeeProfile(empId){
     // Filled in by the employee in "Mes infos"; shown to the true admin only (not to store admins).
     if(isTrueAdmin()){
       html+="<h3>Coordonnées <span class='hint' style='font-weight:normal'>(l'employé(e) peut aussi les modifier dans « Mes infos »)</span></h3>";
+      if(!contactsReady) html+=CONTACTS_UNAVAILABLE;
       html+="<div class='row' style='max-width:560px;flex-wrap:wrap'>";
-      html+="<div class='field'><label>Téléphone <a id='ep-phone-link'>Appeler</a></label><input type='tel' id='ep-phone' placeholder='Non renseigné' value='"+escAttr(emp.phone||"")+"'></div>";
-      html+="<div class='field'><label>E-mail <a id='ep-email-link'>Écrire</a></label><input type='email' id='ep-email' placeholder='Non renseigné' value='"+escAttr(emp.email||"")+"'></div>";
+      html+="<div class='field'><label>Téléphone <a id='ep-phone-link'>Appeler</a></label><input type='tel' id='ep-phone' placeholder='Non renseigné' value='"+escAttr(contactOf(emp.id).phone)+"'></div>";
+      html+="<div class='field'><label>E-mail <a id='ep-email-link'>Écrire</a></label><input type='email' id='ep-email' placeholder='Non renseigné' value='"+escAttr(contactOf(emp.id).email)+"'></div>";
       html+="</div>";
     }
     var acct = ONLINE && currentProfile && hasAdminAccess() ? accountsByEmployee[emp.id] : null;
@@ -4844,17 +4896,18 @@ function renderEmployeeProfile(empId){
       var otherColors=state.employees.filter(function(e){return e.id!==emp.id;}).map(function(e){return e.color;});
       openColorPicker(emp.color, function(c){ emp.color=c; saveState(); render(); }, otherColors);
     });
-    if(isTrueAdmin()) ["phone","email"].forEach(function(f){
-      var inp=document.getElementById("ep-"+f), link=document.getElementById("ep-"+f+"-link");
-      function syncLink(){
-        var v=emp[f]||"";
-        link.style.display = v ? "" : "none";
-        link.href = f==="phone" ? "tel:"+v.replace(/[^\d+]/g,"") : "mailto:"+encodeURIComponent(v).replace(/%40/g,"@");
-      }
-      syncLink();
-      // no re-render: it would drop the focus when tabbing from one field to the next
-      inp.addEventListener("change", function(){ emp[f]=inp.value.trim(); saveState(); syncLink(); });
-    });
+    if(isTrueAdmin()){
+      var syncContactLinks=function(){
+        var c=contactOf(emp.id), tel=document.getElementById("ep-phone-link"), mail=document.getElementById("ep-email-link");
+        if(!tel || !mail) return; // another page was opened meanwhile
+        tel.style.display = c.phone ? "" : "none";
+        tel.href="tel:"+c.phone.replace(/[^\d+]/g,"");
+        mail.style.display = c.email ? "" : "none";
+        mail.href="mailto:"+encodeURIComponent(c.email).replace(/%40/g,"@");
+      };
+      syncContactLinks();
+      bindContactInputs(emp.id, "ep-", syncContactLinks);
+    }
     document.getElementById("ep-vacation").addEventListener("change", function(e){
       var v=e.target.value.trim();
       emp.vacationDaysPerYear = v==="" ? null : Math.max(0, parseFloat(v)||0);
@@ -6449,7 +6502,13 @@ function renderData(){
 }
 
 /* ---------- Leave requests (vacances / congé) ---------- */
-var LEAVE_TYPE_LABELS={vacation:"Vacances", dayoff:"Congé", unavailable:"Indisponibilité", sick:"Maladie", earlyleave:"Départ anticipé"};
+var LEAVE_TYPE_LABELS={vacation:"Vacances", dayoff:"Congé", unavailable:"Indisponibilité", sick:"Maladie", earlyleave:"Départ anticipé", overtime:"Heures sup."};
+// "Heures sup." requests: signed hours, + done in extra, − still owed.
+function fmtSignedHours(h){ h=+h||0; return (h>0?"+":h<0?"−":"")+Math.abs(h)+"h"; }
+// Type label for the lists without an amount column.
+function requestTypeLabel(r){
+  return (LEAVE_TYPE_LABELS[r.type]||r.type)+(r.type==="overtime"?" ("+fmtSignedHours(r.hours)+")":"");
+}
 var LEAVE_STATUS_LABELS={pending:"En attente", approved:"Approuvée", rejected:"Refusée", cancelled:"Annulée"};
 var leaveFilter={employee:"", type:"", status:""}; // staff "Demandes" tab only -- not persisted
 // Column sort for the same tables: by default by start date, earliest first.
@@ -6480,13 +6539,13 @@ function renderLeaveTabStaff(el){
     return {_kind:"hours", id:h.id, employee_id:h.employee_id, type:"overtime", start_date:h.log_date, end_date:h.log_date, note:h.note, status:h.status, hours:h.hours, created_at:h.created_at};
   });
   var allItems=leaveRequests.map(function(r){ var c=clone(r); c._kind="leave"; return c; }).concat(hourItems);
-  var html="<h2>Demandes de congé</h2>";
+  var html="<h2>Demandes</h2>";
   if(!allItems.length){ html+="<p class='empty-note'>Aucune demande.</p>"; el.innerHTML=html; return; }
   var today=dateStr(new Date());
   var empOptions=Array.from(new Set(allItems.map(function(r){ return r.employee_id; })))
     .map(function(id){ var e=getEmployee(id); return {id:id, name:e?e.name:id}; })
     .sort(function(a,b){ return a.name.localeCompare(b.name); });
-  var typeLabels=Object.assign({overtime:"Heures supp."}, LEAVE_TYPE_LABELS);
+  var typeLabels=LEAVE_TYPE_LABELS;
   html+="<div class='row' style='align-items:flex-end;gap:10px;margin-bottom:14px;flex-wrap:wrap'>";
   html+="<div class='field' style='flex:none;width:180px'><label>Employé</label><select id='lf-emp'><option value=''>Tous</option>"+
     empOptions.map(function(o){ return "<option value='"+o.id+"' "+(leaveFilter.employee===o.id?"selected":"")+">"+escAttr(o.name)+"</option>"; }).join("")+"</select></div>";
@@ -6504,7 +6563,7 @@ function renderLeaveTabStaff(el){
   });
   var statusRank={pending:0, approved:1, rejected:2, cancelled:3};
   function amountOf(r){
-    if(r._kind==="hours") return +r.hours||0;
+    if(r.type==="overtime") return +r.hours||0;
     var e=getEmployee(r.employee_id); return e?countLeaveDays(e, r.start_date, r.end_date):0;
   }
   var sortValue={
@@ -6543,12 +6602,12 @@ function renderLeaveTabStaff(el){
       (canDecide?"<th></th>":"")+"</tr></thead><tbody>";
     list.forEach(function(r){
       var emp=getEmployee(r.employee_id);
-      var amount = r._kind==="hours" ? r.hours+"h" : (emp?countLeaveDays(emp, r.start_date, r.end_date):"—");
+      var amount = r.type==="overtime" ? fmtSignedHours(r.hours) : (emp?countLeaveDays(emp, r.start_date, r.end_date):"—");
       h+="<tr data-req-kind='"+r._kind+"' data-req-id='"+r.id+"'><td>"+(emp?escAttr(emp.name):r.employee_id)+"</td>"+
         "<td>"+(typeLabels[r.type]||r.type)+"</td><td>"+r.start_date+"</td><td>"+r.end_date+"</td>"+
         "<td class='num'>"+amount+"</td>"+
-        "<td>"+escAttr(r.note||"")+"</td><td>"+submittedTag(r.created_at)+"</td><td><span class='leave-status "+r.status+"'>"+LEAVE_STATUS_LABELS[r.status]+"</span>"+
-        (r.cancel_requested?" <span class='leave-status pending' title=\"L'employé(e) a demandé l'annulation de ce congé déjà approuvé\">Annulation demandée</span>":"")+"</td>";
+        "<td class='note-col'>"+escAttr(r.note||"")+"</td><td>"+submittedTag(r.created_at)+"</td><td class='status-col'><span class='leave-status "+r.status+"'>"+LEAVE_STATUS_LABELS[r.status]+"</span>"+
+        (r.cancel_requested?" <span class='leave-status pending' title=\"L'employé(e) a demandé l'annulation de cette demande déjà approuvée\">Annulation demandée</span>":"")+"</td>";
       if(canDecide){
         var actions="";
         if(r.status==="cancelled") actions="";
@@ -6598,7 +6657,7 @@ function renderLeaveTabStaff(el){
     if(reopenBtn) reopenBtn.addEventListener("click", function(){ decideRequestItem(kind, id, "pending").then(renderLeaveTab).catch(function(){}); });
     var confirmCancelBtn=tr.querySelector("[data-action=confirm-cancel]");
     if(confirmCancelBtn) confirmCancelBtn.addEventListener("click", function(){
-      if(!confirm("Confirmer l'annulation de ce congé déjà approuvé ? La demande sera supprimée définitivement.")) return;
+      if(!confirm("Confirmer l'annulation de cette demande déjà approuvée ? La demande sera supprimée définitivement.")) return;
       sb.from("leave_requests").delete().eq("id", id).then(function(res){
         if(res.error){ alert("Erreur : "+res.error.message); return; }
         return loadLeaveRequests().then(renderLeaveTab);
@@ -6651,13 +6710,14 @@ function renderLeaveTabEmployee(el){
   if(!emp){ el.innerHTML="<h2>Mes demandes</h2><p class='empty-note'>Votre compte n'est lié à aucune fiche employé. Contactez l'administrateur.</p>"; return; }
   var today=dateStr(new Date());
   var html="<h2>Mes demandes</h2>";
-  html+="<p class='hint'>Une demande de <b>congé</b> est une absence ponctuelle et ne compte pas sur vos jours de vacances ; une demande de <b>vacances</b> est déduite de votre solde annuel ; une déclaration de <b>maladie</b> est ajoutée directement à vos absences, sans attendre d'approbation ; un <b>départ anticipé</b> porte sur un seul jour — précisez l'heure de départ dans la note.</p>";
+  html+="<p class='hint'>Une demande de <b>congé</b> est une absence ponctuelle et ne compte pas sur vos jours de vacances ; une demande de <b>vacances</b> est déduite de votre solde annuel ; une déclaration de <b>maladie</b> est ajoutée directement à vos absences, sans attendre d'approbation ; un <b>départ anticipé</b> porte sur un seul jour — précisez l'heure de départ dans la note ; des <b>heures sup.</b> portent sur un seul jour : <b>+</b> pour des heures faites en plus, <b>−</b> pour des heures à rattraper, avec la raison dans la note.</p>";
   html+="<div class='row' style='max-width:640px;flex-wrap:wrap;align-items:flex-end'>";
-  html+="<div class='field' style='flex:none;width:150px'><label>Type</label><select id='lr-type'><option value='vacation'>Vacances</option><option value='dayoff'>Congé</option><option value='sick'>Maladie</option><option value='earlyleave'>Départ anticipé</option></select></div>";
+  html+="<div class='field' style='flex:none;width:150px'><label>Type</label><select id='lr-type'><option value='vacation'>Vacances</option><option value='dayoff'>Congé</option><option value='sick'>Maladie</option><option value='earlyleave'>Départ anticipé</option><option value='overtime'>Heures sup.</option></select></div>";
   html+="<div class='row' style='flex:none;gap:10px'>";
   html+="<div class='field' style='flex:none'><label id='lr-start-label'>Du</label><input type='date' id='lr-start' value='"+today+"'></div>";
   html+="<div class='field' style='flex:none' id='lr-end-field'><label>Au</label><input type='date' id='lr-end' value='"+today+"'></div>";
   html+="</div>";
+  html+="<div class='field' style='flex:none;width:130px;display:none' id='lr-hours-field'><label for='lr-hours'>Heures (+ / −)</label><input type='number' id='lr-hours' min='-24' max='24' step='0.25' placeholder='p.ex. 2 ou -1.5'></div>";
   html+="<div class='field'><label id='lr-note-label'>Note (optionnel)</label><input type='text' id='lr-note' placeholder='p.ex. rendez-vous médical'></div>";
   html+="<div class='field' style='flex:none'><button class='btn btn-sm' id='lr-send'>Envoyer la demande</button></div>";
   html+="</div>";
@@ -6687,8 +6747,8 @@ function renderLeaveTabEmployee(el){
       var action = r.status==="pending" ? "<button class='icon-btn' data-action='withdraw' title='Retirer'>✕</button>" :
         r.status==="approved" ? (r.cancel_requested ? "<span class='hint'>Annulation demandée</span>" : "<button class='btn btn-sm' data-action='cancel-req'>Annuler</button>") : "";
       html+="<tr data-lr='"+r.id+"'><td>"+(LEAVE_TYPE_LABELS[r.type]||r.type)+"</td><td>"+r.start_date+"</td><td>"+r.end_date+"</td>"+
-        "<td class='num'>"+countLeaveDays(emp, r.start_date, r.end_date)+"</td>"+
-        "<td>"+escAttr(r.note||"")+"</td><td><span class='leave-status "+r.status+"'>"+LEAVE_STATUS_LABELS[r.status]+"</span></td>"+
+        "<td class='num'>"+(r.type==="overtime" ? fmtSignedHours(r.hours) : countLeaveDays(emp, r.start_date, r.end_date))+"</td>"+
+        "<td class='note-col'>"+escAttr(r.note||"")+"</td><td class='status-col'><span class='leave-status "+r.status+"'>"+LEAVE_STATUS_LABELS[r.status]+"</span></td>"+
         "<td>"+action+"</td></tr>";
     });
     html+="</tbody></table>";
@@ -6696,22 +6756,32 @@ function renderLeaveTabEmployee(el){
   el.innerHTML=html;
   var typeSel=el.querySelector("#lr-type"), startInput=el.querySelector("#lr-start"), endInput=el.querySelector("#lr-end");
   var endField=el.querySelector("#lr-end-field"), noteInput=el.querySelector("#lr-note");
-  function syncEarlyLeaveFields(){
-    var isEarly=typeSel.value==="earlyleave";
-    endField.style.display=isEarly?"none":"";
-    if(isEarly) endInput.value=startInput.value;
-    noteInput.placeholder=isEarly?"p.ex. je pars à 16h00":"p.ex. rendez-vous médical";
+  var hoursField=el.querySelector("#lr-hours-field"), hoursInput=el.querySelector("#lr-hours");
+  function isSingleDay(){ return typeSel.value==="earlyleave" || typeSel.value==="overtime"; }
+  function syncTypeFields(){
+    var isEarly=typeSel.value==="earlyleave", isOver=typeSel.value==="overtime";
+    endField.style.display=isSingleDay()?"none":"";
+    if(isSingleDay()) endInput.value=startInput.value;
+    hoursField.style.display=isOver?"":"none";
+    el.querySelector("#lr-start-label").textContent=isSingleDay()?"Date":"Du";
+    el.querySelector("#lr-note-label").textContent=isOver?"Raison (obligatoire)":isEarly?"Heure de départ (obligatoire)":"Note (optionnel)";
+    noteInput.placeholder=isOver?"p.ex. inventaire après la fermeture":isEarly?"p.ex. je pars à 16h00":"p.ex. rendez-vous médical";
   }
-  typeSel.addEventListener("change", syncEarlyLeaveFields);
-  startInput.addEventListener("change", function(){ if(typeSel.value==="earlyleave") endInput.value=startInput.value; });
-  syncEarlyLeaveFields();
+  typeSel.addEventListener("change", syncTypeFields);
+  startInput.addEventListener("change", function(){ if(isSingleDay()) endInput.value=startInput.value; });
+  syncTypeFields();
   el.querySelector("#lr-send").addEventListener("click", function(){
     var type=typeSel.value;
-    var start=startInput.value, end=type==="earlyleave"?start:endInput.value;
-    if(!start || !end){ alert("Choisissez une date de début et de fin."); return; }
+    var start=startInput.value, end=isSingleDay()?start:endInput.value;
+    if(!start || !end){ alert(isSingleDay()?"Choisissez une date.":"Choisissez une date de début et de fin."); return; }
     if(end<start){ alert("La date de fin doit être après la date de début."); return; }
     var note=noteInput.value.trim();
     if(type==="earlyleave" && !note){ alert("Indiquez l'heure de départ dans la note."); return; }
+    var hours=parseFloat(hoursInput.value);
+    if(type==="overtime"){
+      if(!hours || Math.abs(hours)>24){ alert("Indiquez le nombre d'heures : positif pour des heures en plus, négatif pour des heures à rattraper (24 au maximum)."); return; }
+      if(!note){ alert("Indiquez la raison dans la note."); return; }
+    }
     var btn=el.querySelector("#lr-send"); btn.disabled=true;
     // Maladie: self-serve, like a flexible employee's ordinary logged hours -- goes straight to
     // "approved" (see the "send" policy on leave_requests in schema.sql), which immediately mirrors
@@ -6719,7 +6789,10 @@ function renderLeaveTabEmployee(el){
     // someone reporting they're sick. Départ anticipé stays a plain pending request -- it's never
     // mirrored into absences at all (see leave_request_to_absence()), since the employee is still
     // working most of that day.
-    sb.from("leave_requests").insert({employee_id:empId, type:type, start_date:start, end_date:end, note:note, status: type==="sick" ? "approved" : "pending"}).then(function(res){
+    // Heures sup. is likewise never an absence: a signed number of hours a manager/admin confirms.
+    var row={employee_id:empId, type:type, start_date:start, end_date:end, note:note, status: type==="sick" ? "approved" : "pending"};
+    if(type==="overtime") row.hours=hours;
+    sb.from("leave_requests").insert(row).then(function(res){
       if(res.error){ alert("Erreur : "+res.error.message); btn.disabled=false; return; }
       return loadLeaveRequests().then(function(){ renderLeaveTabEmployee(el); });
     });
@@ -6737,7 +6810,7 @@ function renderLeaveTabEmployee(el){
   el.querySelectorAll("[data-action=cancel-req]").forEach(function(btn){
     btn.addEventListener("click", function(){
       var id=btn.closest("[data-lr]").getAttribute("data-lr");
-      if(!confirm("Demander l'annulation de ce congé ? Il reste approuvé jusqu'à ce qu'un responsable confirme l'annulation.")) return;
+      if(!confirm("Demander l'annulation de cette demande ? Elle reste approuvée jusqu'à ce qu'un responsable confirme l'annulation.")) return;
       sb.from("leave_requests").update({cancel_requested:true}).eq("id", id).then(function(res){
         if(res.error){ alert("Erreur : "+res.error.message); return; }
         return loadLeaveRequests().then(function(){ renderLeaveTabEmployee(el); });
@@ -6783,7 +6856,7 @@ function absenceDayInfo(ds){
     });
   });
   leaveRequests.forEach(function(lr){
-    if(lr.status!=="pending" || ds<lr.start_date || ds>lr.end_date) return;
+    if(lr.type==="overtime" || lr.status!=="pending" || ds<lr.start_date || ds>lr.end_date) return;
     var emp=getEmployee(lr.employee_id);
     if(emp && empMatchesAbsencesFilter(emp)) pending.push({emp:emp, type:lr.type, lr:lr});
   });
@@ -6853,7 +6926,7 @@ function renderAbsencesTab(){
     html+="<table><thead><tr><th>Employé</th><th>Type</th><th>Du</th><th>Au</th><th>Note</th>"+(isAdmin?"<th></th>":"")+"</tr></thead><tbody>";
     pendingAll.forEach(function(lr){
       var emp=getEmployee(lr.employee_id);
-      html+="<tr data-lr='"+lr.id+"'><td>"+(emp?escAttr(emp.name):lr.employee_id)+"</td><td>"+(LEAVE_TYPE_LABELS[lr.type]||lr.type)+"</td><td>"+lr.start_date+"</td><td>"+lr.end_date+"</td><td>"+escAttr(lr.note||"")+"</td>"+
+      html+="<tr data-lr='"+lr.id+"'><td>"+(emp?escAttr(emp.name):lr.employee_id)+"</td><td>"+requestTypeLabel(lr)+"</td><td>"+lr.start_date+"</td><td>"+lr.end_date+"</td><td class='note-col'>"+escAttr(lr.note||"")+"</td>"+
         (isAdmin?"<td class='row-actions'><button class='btn btn-sm' data-action='approve'>Approuver</button> <button class='btn btn-sm btn-danger' data-action='reject'>Refuser</button></td>":"")+"</tr>";
     });
     html+="</tbody></table>";
@@ -6870,7 +6943,7 @@ function renderAbsencesTab(){
       html+="<table><thead><tr><th>Employé</th><th>Type</th><th>Du</th><th>Au</th><th>Note</th><th></th></tr></thead><tbody>";
       acceptedAll.forEach(function(lr){
         var emp=getEmployee(lr.employee_id);
-        html+="<tr data-lr='"+lr.id+"'><td>"+(emp?escAttr(emp.name):lr.employee_id)+"</td><td>"+(LEAVE_TYPE_LABELS[lr.type]||lr.type)+"</td><td>"+lr.start_date+"</td><td>"+lr.end_date+"</td><td>"+escAttr(lr.note||"")+"</td>"+
+        html+="<tr data-lr='"+lr.id+"'><td>"+(emp?escAttr(emp.name):lr.employee_id)+"</td><td>"+requestTypeLabel(lr)+"</td><td>"+lr.start_date+"</td><td>"+lr.end_date+"</td><td class='note-col'>"+escAttr(lr.note||"")+"</td>"+
           "<td class='row-actions'><button class='btn btn-sm btn-danger' data-action='cancel-approved'>Annuler</button></td></tr>";
       });
       html+="</tbody></table>";
@@ -6917,7 +6990,7 @@ function renderAbsencesTab(){
     var a=tr.querySelector("[data-action=approve]"); if(a) a.addEventListener("click", function(){ decideLeaveRequest(id,"approved").then(renderAbsencesTab).catch(function(){}); });
     var r=tr.querySelector("[data-action=reject]"); if(r) r.addEventListener("click", function(){ decideLeaveRequest(id,"rejected").then(renderAbsencesTab).catch(function(){}); });
     var c=tr.querySelector("[data-action=cancel-approved]"); if(c) c.addEventListener("click", function(){
-      if(!confirm("Annuler ce congé déjà approuvé ?")) return;
+      if(!confirm("Annuler cette demande déjà approuvée ?")) return;
       sb.from("leave_requests").delete().eq("id", id).then(function(res){
         if(res.error){ alert("Erreur : "+res.error.message); return; }
         return loadLeaveRequests().then(renderAbsencesTab);
@@ -6999,9 +7072,8 @@ function updatePrintButtonLabel(){
   btn.textContent = n===0 ? "Aucun magasin à imprimer" : n===1 ? "Imprimer le magasin" : "Imprimer les "+n+" magasins";
 }
 
-// "Mes infos": every employee's self-service page -- their own contact details (phone/email, the
-// only fields their account is allowed to write -- see employee_may_only_touch_contact() in
-// schema.sql) plus a read-only summary of their contract and vacation balance. Shown to anyone with
+// "Mes infos": every employee's self-service page -- their own contact details (phone/email, in
+// their own table that only they and the admin can read -- employee_contacts in schema.sql) plus a read-only summary of their contract and vacation balance. Shown to anyone with
 // an employee link, not just role="employee" (a manager/admin linked to a record benefits too).
 function renderMyInfo(){
   var el=document.getElementById("card-myinfo");
@@ -7022,9 +7094,10 @@ function renderMyInfo(){
   }
 
   var html="<h2>Mes infos</h2>";
+  if(!contactsReady) html+=CONTACTS_UNAVAILABLE;
   html+="<div style='max-width:420px'>";
-  html+="<div class='field'><label>Téléphone</label><input type='tel' id='mi-phone' inputmode='tel' placeholder='p.ex. 079 123 45 67' value='"+escAttr(emp.phone||"")+"'></div>";
-  html+="<div class='field'><label>E-mail</label><input type='email' id='mi-email' inputmode='email' placeholder='p.ex. prenom@exemple.com' value='"+escAttr(emp.email||"")+"'></div>";
+  html+="<div class='field'><label>Téléphone</label><input type='tel' id='mi-phone' inputmode='tel' placeholder='p.ex. 079 123 45 67' value='"+escAttr(contactOf(empId).phone)+"'></div>";
+  html+="<div class='field'><label>E-mail</label><input type='email' id='mi-email' inputmode='email' placeholder='p.ex. prenom@exemple.com' value='"+escAttr(contactOf(empId).email)+"'></div>";
   html+="</div>";
 
   html+="<h3 style='margin-top:22px'>Mon contrat</h3>";
@@ -7036,15 +7109,7 @@ function renderMyInfo(){
   html+="<p class='hint' style='margin-top:14px'>Pour tout changement de taux, de contrat ou de droit aux vacances, contactez l'administrateur.</p>";
 
   el.innerHTML=html;
-  function saveField(field, input){
-    var v=input.value.trim();
-    if((emp[field]||"")===v) return;
-    emp[field]=v;
-    saveState();
-  }
-  var phoneInput=document.getElementById("mi-phone"), emailInput=document.getElementById("mi-email");
-  phoneInput.addEventListener("change", function(){ saveField("phone", phoneInput); });
-  emailInput.addEventListener("change", function(){ saveField("email", emailInput); });
+  bindContactInputs(empId, "mi-");
 }
 // Documents: the scanned/signed weekly schedule a manager (or admin) deposits for their store at
 // the end of the week. A plain manager may upload/delete for their own store(s) -- no "admin
@@ -7215,6 +7280,7 @@ function switchTab(tab){
   document.getElementById("view-leave").classList.toggle("active", tab==="leave");
   document.getElementById("view-absences").classList.toggle("active", tab==="absences");
   document.getElementById("view-mypage").classList.toggle("active", tab==="mypage");
+  document.getElementById("view-myleave").classList.toggle("active", tab==="myleave");
   document.getElementById("view-myinfo").classList.toggle("active", tab==="myinfo");
   document.getElementById("view-myhours").classList.toggle("active", tab==="myhours");
   document.getElementById("view-documents").classList.toggle("active", tab==="documents");
@@ -7223,13 +7289,14 @@ function switchTab(tab){
   if(tab==="leave") renderLeaveTab();
   if(tab==="absences") renderAbsencesTab();
   if(tab==="mypage") renderMyPage();
+  if(tab==="myleave") renderMyLeave();
   if(tab==="myinfo") renderMyInfo();
   if(tab==="myhours") renderMyHours();
   if(tab==="documents") loadDocuments().then(renderDocuments);
 }
 // A manager (or admin) who is also linked to an employee record: their own read-only schedule for
-// the week, plus the same leave-request form/history an employee gets -- the staff tabs (Planning,
-// Demandes) show everyone's/the team's view, this is just theirs.
+// the week -- the staff tabs (Planning, Demandes) show everyone's/the team's view, this is just
+// theirs. Their own requests are next to it, in "Mes demandes" (renderMyLeave).
 function renderMyPage(){
   var el=document.getElementById("card-mypage");
   if(!el || !currentProfile) return;
@@ -7256,11 +7323,10 @@ function renderMyPage(){
   el.innerHTML=html;
   document.getElementById("mp-prev").addEventListener("click", function(){ state.ui.currentWeekKey=shiftWeekKey(state.ui.currentWeekKey,-1); saveState(); renderMyPage(); });
   document.getElementById("mp-next").addEventListener("click", function(){ state.ui.currentWeekKey=shiftWeekKey(state.ui.currentWeekKey,1); saveState(); renderMyPage(); });
-  var leaveEl=document.createElement("div");
-  leaveEl.id="card-mypage-leave";
-  leaveEl.style.marginTop="24px";
-  el.appendChild(leaveEl);
-  renderLeaveTabEmployee(leaveEl);
+}
+// "Mes demandes" for a manager (or a linked admin): the same request form/history an employee gets.
+function renderMyLeave(){
+  if(currentProfile) renderLeaveTabEmployee(document.getElementById("card-myleave"));
 }
 // A "flexible" (worksFromHome) employee logs their own hours instead of being scheduled in shifts.
 // Logging within the week's normal target saves immediately; going over it needs a manager/admin to
@@ -7388,7 +7454,7 @@ var ADMIN_LIGHT_SAFE=".tab-btn,.store-tab-btn,.nav-item,.nav-toggle,#btn-prev-we
   "#mp-prev,#mp-next,#mh-prev,#mh-next,#mh-today,#btn-data-prev,#btn-data-next,#btn-data-year,#data-month,"+
   "#lf-emp,#lf-type,#lf-status,#lf-reset,[data-action=back],[data-action=edit-emp],[data-action=profile],"+
   "[data-action=cancel],[data-action=toggle-archived],#btn-print-all,#btn-files-menu,#btn-export,#btn-export-params,#btn-logout,"+
-  "#print-close-overlay,.modal-overlay[data-light-safe],[data-action=doc-download]";
+  "#print-close-overlay,.modal-overlay[data-light-safe],[data-action=doc-download],#ep-phone-link,#ep-email-link";
 function adminLightBlock(){ alert("Mode consultation (admin léger) : vous voyez tout, mais vous ne pouvez rien modifier ici."); }
 function setupAdminLightGuard(){
   document.addEventListener("click", function(e){
