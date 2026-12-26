@@ -671,7 +671,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.17</span></footer>
+<footer class="app-version">Version <span id="app-version">1.18</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -1790,7 +1790,7 @@ function writableEntry(e, old){
 // What this user may send (the database checks it again; this only avoids refused requests).
 function mayWrite(entry){
   if(!currentProfile) return false;
-  if(currentProfile.role==="admin") return true;
+  if(currentProfile.role==="admin") return !isAdminLight(); // read-only: the database refuses every write
   if(currentProfile.role==="manager"){
     if(entry.table==="shifts") return (currentProfile.store_ids||[]).indexOf(entry.row.store_id)>=0 && !isWeekStoreFrozen(entry.row.week_key, entry.row.store_id)
       && (isStoreAdmin() || isWeekStoreShared(entry.row.week_key, entry.row.store_id)); // not shared yet: invisible to a plain manager
