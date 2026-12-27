@@ -694,7 +694,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.23</span></footer>
+<footer class="app-version">Version <span id="app-version">1.24</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -1679,6 +1679,11 @@ var accountsByEmployee={}, accountsByUserId={}; // admin: every login profile; s
 var serverRows={};                     // "table|key" → {table, key, row, json} as the server has it
 var syncTimer=null, syncBusy=false, syncAgain=false, syncRetryTimer=null;
 var remoteRenderTimer=null;
+/* Every change comes back as a live event, ours included, sometimes after we've changed the row
+   again. ownWrites remembers what we sent and haven't seen come back: "table|key" → {writes:[json,
+   or "" for a deletion], skipped:event, timer}. rowSeq numbers the last time a row was sent or
+   received, so a full read that started earlier doesn't bring an older version back. */
+var ownWrites={}, rowSeq={}, seqCounter=0;
 
 // Logins: "Karen Müller" → karen.muller@<domain>; a numeric code is stretched to Supabase's minimum
 // length (the manage-account function does the same when it sets it).
@@ -1971,6 +1976,7 @@ function syncNow(){
   });
   if(!sent.length){ setSyncStatus("saved"); return; }
   syncBusy=true; setSyncStatus("saving");
+  sent.forEach(function(s){ noteOwnWrite(s[1], s[0]==="set" ? s[2].json : ""); });
   var jobs=[];
   TABLE_ORDER.forEach(function(t){
     var ups=upserts[t]||[];
@@ -1989,16 +1995,114 @@ function syncNow(){
   });
   Promise.all(jobs.map(function(p){ return p.then(function(res){ if(res.error) throw res.error; return res; }); })).then(function(){
     sent.forEach(function(s){ if(s[0]==="set") serverRows[s[1]]=s[2]; else delete serverRows[s[1]]; });
+    expireOwnWrites(sent.map(function(s){ return s[1]; }));
     syncBusy=false;
     if(syncAgain){ syncAgain=false; syncNow(); } else setSyncStatus("saved");
   }).catch(function(err){
     syncBusy=false;
     console.error("Sync failed", err);
     setSyncStatus("error", err && err.message);
-    // Some requests may have gone through: re-read the server state before trying again.
-    clearTimeout(syncRetryTimer);
-    syncRetryTimer=setTimeout(function(){ refreshServerRows().then(syncNow); }, 5000);
+    sent.forEach(function(s){ forgetOwnWrites(s[1]); });
+    retrySync();
   });
+}
+// Some requests may have gone through: re-read the server state before trying again. Keeps trying
+// while the connection is down.
+function retrySync(){
+  clearTimeout(syncRetryTimer);
+  syncRetryTimer=setTimeout(function(){
+    reconcileWithServer().then(syncNow, function(err){ console.error("Reconcile failed", err); setSyncStatus("error", err && err.message); retrySync(); });
+  }, 5000);
+}
+function noteOwnWrite(k, json){
+  var o=ownWrites[k] || (ownWrites[k]={writes:[], skipped:null, timer:null});
+  clearTimeout(o.timer); o.timer=null;
+  o.writes.push(json);
+  rowSeq[k]=++seqCounter;
+}
+function forgetOwnWrites(k){
+  var o=ownWrites[k]; if(!o) return;
+  clearTimeout(o.timer); delete ownWrites[k];
+}
+// Saved, but the live event never came (connection cut): stop waiting for it after a while, and
+// take in what was set aside meanwhile.
+function expireOwnWrites(keys){
+  keys.forEach(function(k){
+    var o=ownWrites[k]; if(!o) return;
+    clearTimeout(o.timer);
+    o.timer=setTimeout(function(){
+      if(ownWrites[k]!==o) return;
+      if(syncBusy){ expireOwnWrites([k]); return; }
+      delete ownWrites[k];
+      if(o.skipped && applyServerRow(k, o.skipped.entry)) afterRemoteRows();
+    }, 15000);
+  });
+}
+// A row as it is on this page right now, in the form it would be sent (undefined: not there).
+function localEntry(k, table, rows){
+  var s=Object.assign({}, officialState()), weeks={};
+  rows.forEach(function(r){ if(r && r.week_key && s.weeks[r.week_key]) weeks[r.week_key]=s.weeks[r.week_key]; });
+  s.weeks=weeks;
+  if(table!=="stores") s.stores=[];
+  if(table!=="employees") s.employees=[];
+  var e=stateToRows(s)[k];
+  return e && writableEntry(e, serverRows[k]);
+}
+/* Takes in one row as the server has it (entry null: deleted there). A change made on this page and
+   not saved yet is never overwritten: it stays and is sent again. For records with separate fields
+   (employee, store, week...) only the fields changed here are kept, the others follow the server.
+   Returns true if something on the page may have changed. */
+function applyServerRow(k, entry){
+  var old=serverRows[k];
+  if(!old && !entry) return false;
+  if(old && entry && old.json===entry.json) return false;
+  var table=(entry||old).table;
+  var mine=localEntry(k, table, [old && old.row, entry && entry.row]);
+  var changedHere = (mine ? mine.json : "")!==(old ? old.json : "") && mayWrite(mine||old);
+  if(entry) serverRows[k]=entry; else delete serverRows[k];
+  if(changedHere){
+    scheduleSync();
+    if(!mine || !entry || !old || table==="shifts") return false;
+    var base=old.row.data, local=mine.row.data, merged=clone(entry.row.data);
+    if([base,local,merged].some(function(d){ return !d || typeof d!=="object" || Array.isArray(d); })) return false;
+    Object.keys(Object.assign({}, base, local)).forEach(function(f){
+      if(stableJSON(local[f])===stableJSON(base[f])) return;
+      if(local[f]===undefined) delete merged[f]; else merged[f]=clone(local[f]);
+    });
+    putRowInState(rowEntry(table, Object.assign({}, entry.row, {data:merged})));
+    return true;
+  }
+  if(!entry){ removeRowFromState(old); return true; }
+  if(old && table==="shifts" && old.row.week_key!==entry.row.week_key) removeRowFromState(old);
+  putRowInState(entry);
+  return true;
+}
+function afterRemoteRows(){
+  lastSavedJSON=JSON.stringify(state); // a change from someone else is not something to undo here
+  scheduleRemoteRender();
+}
+// Compares a full read (or one week's shifts, with `only`) with what we knew, row by row. Rows sent
+// or received since the read began (startSeq) are newer than it: left alone.
+function applyServerSnapshot(fresh, startSeq, only){
+  var changed=false, keys=Object.assign({}, serverRows, fresh);
+  function rank(k){ return TABLE_ORDER.indexOf(keys[k].table); }
+  Object.keys(keys).sort(function(a,b){ return rank(a)-rank(b); }).forEach(function(k){
+    if(only && !only(keys[k])) return;
+    if(ownWrites[k] || (rowSeq[k]||0)>startSeq) return;
+    if(applyServerRow(k, fresh[k]||null)) changed=true;
+  });
+  if(changed) afterRemoteRows();
+}
+function reconcileWithServer(){
+  var startSeq=seqCounter;
+  return fetchServerRows().then(function(fresh){ applyServerSnapshot(fresh, startSeq); });
+}
+// After a cut (Wi-Fi, laptop asleep) the live events sent meanwhile are gone: read everything again.
+var liveOnce=false;
+function onLiveStatus(status){
+  if(status!=="SUBSCRIBED") return;
+  if(liveOnce) reconcileWithServer().catch(function(err){ console.error("Reconcile failed", err); retrySync(); });
+  liveOnce=true;
 }
 function setSyncStatus(st, detail){
   var el=document.getElementById("sync-status");
@@ -2014,25 +2118,32 @@ window.addEventListener("beforeunload", function(e){
   if((ONLINE && st && /pending|saving|error/.test(st.className)) || (draft && !draft.review && draftChanges().length)){ e.preventDefault(); e.returnValue=""; }
 });
 
-// Reads every table (1000 rows per request is Supabase's cap).
+// Reads every table (1000 rows per request is Supabase's cap). Each page starts after the last key
+// of the one before: without a fixed order, pages may repeat some rows and miss others.
 function fetchAll(table){
-  var out=[];
-  function page(from){
-    return sb.from(table).select(TABLE_COLUMNS[table].join(",")).range(from, from+999).then(function(res){
+  var out=[], single=table!=="week_adjustments", col=TABLE_COLUMNS[table][0];
+  function page(){
+    var q=sb.from(table).select(TABLE_COLUMNS[table].join(",")).order(col);
+    if(single){ if(out.length) q=q.gt(col, out[out.length-1][col]); q=q.limit(1000); }
+    else q=q.order("employee_id").range(out.length, out.length+999);
+    return q.then(function(res){
       if(res.error) throw res.error;
       out=out.concat(res.data);
-      return res.data.length===1000 ? page(from+1000) : out;
+      return res.data.length===1000 ? page() : out;
     });
   }
-  return page(0);
+  return page();
 }
-function refreshServerRows(){
+function fetchServerRows(){
   return Promise.all(TABLE_ORDER.map(function(t){ return fetchAll(t).then(function(rows){ return [t,rows]; }); })).then(function(all){
     var fresh={};
     all.forEach(function(pair){ pair[1].forEach(function(r){ var e=rowEntry(pair[0], r); fresh[pair[0]+"|"+e.key]=e; }); });
-    serverRows=fresh;
     return fresh;
   });
+}
+// First load only: replaces what we know of the server without touching the page's state.
+function refreshServerRows(){
+  return fetchServerRows().then(function(fresh){ serverRows=fresh; return fresh; });
 }
 
 // Live changes from other people: merge the row into the state and redraw.
@@ -2074,42 +2185,28 @@ function onRemoteChange(p){
     return;
   }
   if(!TABLE_COLUMNS[table]) return;
-  if(p.eventType==="DELETE"){
-    var gone=rowEntry(table, p.old||{}), k=table+"|"+gone.key;
-    if(!serverRows[k]) return;
-    var old=serverRows[k]; delete serverRows[k];
-    removeRowFromState(old);
-  } else {
-    var e=rowEntry(table, p.new), key=table+"|"+e.key;
-    if(serverRows[key] && serverRows[key].json===e.json) return; // our own change coming back
-    var prev=serverRows[key];
-    serverRows[key]=e;
-    if(prev && prev.table==="shifts" && prev.row.week_key!==e.row.week_key) removeRowFromState(prev);
-    putRowInState(e);
-    // A week just (un)shared: its shifts didn't change, so no live event brings or removes them.
-    if(table==="weeks" && !hasAdminAccess()) fetchWeekShifts(e.row.week_key);
+  var gone=p.eventType==="DELETE", entry=rowEntry(table, gone ? (p.old||{}) : p.new), key=table+"|"+entry.key;
+  rowSeq[key]=++seqCounter;
+  var json=gone ? "" : entry.json, own=ownWrites[key];
+  if(gone) entry=null;
+  if(own){
+    var i=own.writes.indexOf(json);
+    if(i<0){ own.skipped={entry:entry}; return; } // older than our own change, which is still to come back
+    own.writes.splice(0, i+1); own.skipped=null;
+    if(!own.writes.length) forgetOwnWrites(key);
+    return; // our own change coming back: the page already has it, or something newer
   }
-  lastSavedJSON=JSON.stringify(state); // a change from someone else is not something to undo here
-  scheduleRemoteRender();
+  if(applyServerRow(key, entry)) afterRemoteRows();
+  // A week just (un)shared: its shifts didn't change, so no live event brings or removes them.
+  if(table==="weeks" && entry && !hasAdminAccess()) fetchWeekShifts(entry.row.week_key);
 }
 function fetchWeekShifts(weekKey){
+  var startSeq=seqCounter;
   sb.from("shifts").select(TABLE_COLUMNS.shifts.join(",")).eq("week_key", weekKey).then(function(res){
     if(res.error){ console.error("fetchWeekShifts failed", res.error); return; }
-    var changed=false, seen={};
-    res.data.forEach(function(r){
-      var e=rowEntry("shifts", r), key="shifts|"+e.key;
-      seen[key]=true;
-      if(serverRows[key] && serverRows[key].json===e.json) return;
-      serverRows[key]=e; putRowInState(e); changed=true;
-    });
-    Object.keys(serverRows).forEach(function(key){
-      var old=serverRows[key];
-      if(old.table!=="shifts" || old.row.week_key!==weekKey || seen[key]) return;
-      delete serverRows[key]; removeRowFromState(old); changed=true;
-    });
-    if(!changed) return;
-    lastSavedJSON=JSON.stringify(state);
-    scheduleRemoteRender();
+    var fresh={};
+    res.data.forEach(function(r){ var e=rowEntry("shifts", r); fresh["shifts|"+e.key]=e; });
+    applyServerSnapshot(fresh, startSeq, function(e){ return e.table==="shifts" && e.row.week_key===weekKey; });
   });
 }
 function putRowInState(e){
@@ -2138,7 +2235,10 @@ function putRowInState(e){
 function removeRowFromState(e){
   var r=e.row;
   if(e.table==="stores" || e.table==="employees") state[e.table]=state[e.table].filter(function(x){ return x.id!==r.id; });
-  else if(e.table==="weeks") delete state.weeks[r.week_key];
+  else if(e.table==="weeks"){ // its shifts have rows of their own: never drop them along with it
+    var gw=state.weeks[r.week_key];
+    if(gw && !gw.shifts.length) delete state.weeks[r.week_key];
+  }
   else if(e.table==="week_adjustments"){ if(state.weeks[r.week_key]) delete (state.weeks[r.week_key].employeeAdjustments||{})[r.employee_id]; }
   else if(e.table==="shifts" && isDraftScope(r.week_key, r.store_id)) draft.official=draft.official.filter(function(x){ return x.id!==r.id; });
   else if(e.table==="shifts"){ if(state.weeks[r.week_key]) state.weeks[r.week_key].shifts=state.weeks[r.week_key].shifts.filter(function(x){ return x.id!==r.id; }); }
@@ -2515,7 +2615,7 @@ function bootOnline(user){
       document.getElementById("tab-leave-label").textContent = currentProfile.role==="employee" ? "Mes demandes" : "Demandes";
       startApp();
       scheduleSync(); // sends what the migration or the first import changed (admin only)
-      sb.channel("db").on("postgres_changes", {event:"*", schema:"public"}, onRemoteChange).subscribe();
+      sb.channel("db").on("postgres_changes", {event:"*", schema:"public"}, onRemoteChange).subscribe(onLiveStatus);
     });
   }).catch(function(err){ showLoginScreen("Erreur au chargement : "+(err && err.message || err)); });
 }
