@@ -239,6 +239,8 @@ details>summary:hover{color:var(--text) !important;}
 .emp-swatch{width:10px;height:10px;border-radius:3px;flex:none;box-shadow:inset 0 0 0 1px rgba(0,0,0,.12);}
 .emp-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .emp-hours{color:var(--muted);font-size:11px;white-space:nowrap;font-variant-numeric:tabular-nums;}
+.emp-row.has-abs{flex-wrap:wrap;row-gap:0;}
+.emp-abs{flex:0 0 100%;box-sizing:border-box;padding-left:17px;font-size:11px;line-height:1.35;font-weight:600;color:var(--danger);}
 .emp-pin{font-size:10px;opacity:.7;flex:none;}
 .sidebar-hidden{margin-top:12px;}
 .sidebar-hidden summary{cursor:pointer;font-size:11px;text-transform:uppercase;letter-spacing:.06em;font-weight:700;color:var(--muted);margin:2px 0 8px;list-style-position:inside;}
@@ -695,7 +697,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.27</span></footer>
+<footer class="app-version">Version <span id="app-version">1.28</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -5773,6 +5775,36 @@ function employeeWeekAbsenceLabel(emp, weekKey){
   });
   return covered && workDays ? labels.join(" / ") : null;
 }
+/* The employee's recorded absences touching this week, as short texts for the sidebar: "Congé sam.",
+   "Vacances lun.–mer.", "Indisponible jeu. 14:00–16:00". Usual weekly days off are not absences. */
+function employeeWeekAbsenceNotes(emp, weekKey){
+  var groups=[], dates=weekDates(weekKey).map(dateStr);
+  (emp.absences||[]).forEach(function(ab){
+    var part=ab.startTime && ab.endTime ? " "+ab.startTime+"–"+ab.endTime : "";
+    var label=ABSENCE_LABELS[ab.type]||"Absent";
+    dates.forEach(function(ds,i){
+      if(ds<ab.startDate || ds>ab.endDate || !isEmployedOn(emp, ds)) return;
+      var g=groups.find(function(x){ return x.label===label && x.part===part; });
+      if(!g) groups.push(g={label:label, part:part, days:[]});
+      if(g.days.indexOf(i)<0) g.days.push(i);
+    });
+  });
+  function day(i){ return DOW_LABELS[i].slice(0,3).toLowerCase()+"."; }
+  groups.forEach(function(g){ g.days.sort(function(a,b){ return a-b; }); });
+  groups.sort(function(a,b){ return a.days[0]-b.days[0]; });
+  return groups.map(function(g){
+    var runs=[];
+    g.days.forEach(function(i){
+      var last=runs[runs.length-1];
+      if(last && last[1]===i-1) last[1]=i; else runs.push([i,i]);
+    });
+    function text(name, sep){
+      return g.label+" "+runs.map(function(r){ return name(r[0])+(r[1]>r[0] ? sep+name(r[1]) : ""); }).join(", ")+g.part;
+    }
+    return {text:text(day, "–"), title:text(function(i){ return DOW_LABELS[i].toLowerCase()+" "+dates[i].split("-").reverse().join("."); }, " – ")};
+  });
+}
+
 /* Sidebar pins / hides: a personal view preference of this browser (not part of the shared schedule,
    so it stays out of the undo history and the online database). */
 var SIDEBAR_PREFS_KEY=STORAGE_KEY+".sidebar";
@@ -5889,13 +5921,16 @@ function renderSidebar(validation){
         else line="Solde pas appliqué cette semaine";
       }
     }
-    return "<div class='emp-row"+(draggable?" draggable":"")+"' data-emp='"+emp.id+"'"+(draggable?" draggable='true'":"")+">"+
+    var absHtml=employeeWeekAbsenceNotes(emp, wk).map(function(n){
+      return "<span class='emp-abs' title=\""+escAttr(n.title)+"\">"+escAttr(n.text)+"</span>";
+    }).join("");
+    return "<div class='emp-row"+(draggable?" draggable":"")+(absHtml?" has-abs":"")+"' data-emp='"+emp.id+"'"+(draggable?" draggable='true'":"")+">"+
       "<span class='emp-swatch' style='background:"+emp.color+"'></span>"+
       "<span class='emp-name' title='"+escAttr(emp.name)+"'>"+escAttr(emp.name||emp.initials)+"</span>"+
       (sidebarPrefs.pinned.indexOf(emp.id)>=0 ? "<span class='emp-pin' title='Épinglé'>📌</span>" : "")+
       badge+
       "<span class='emp-hours'>"+fmtHoursDisplay(h.used, pt)+"h"+(hourly && !h.target ? "" : "/"+fmtHoursDisplay(h.target, pt)+"h")+"</span>"+
-      "<span class='status-dot "+(hourly?"hourly":h.status)+"' title=\""+escAttr(dotTitle+(line?"\n"+line:""))+"\"></span></div>"; // the balance's effect on the target: in the dot's tooltip
+      "<span class='status-dot "+(hourly?"hourly":h.status)+"' title=\""+escAttr(dotTitle+(line?"\n"+line:""))+"\"></span>"+absHtml+"</div>"; // the balance's effect on the target: in the dot's tooltip
   }
   // Hidden employees leave their section for the collapsed "Masqués" list at the bottom; pinned
   // ones move to the top of their section (still grouped by status, so the drag rules are unchanged).
