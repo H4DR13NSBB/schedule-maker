@@ -694,7 +694,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.22</span></footer>
+<footer class="app-version">Version <span id="app-version">1.23</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -1223,7 +1223,7 @@ function setWeekStoresFrozen(weekKey, storeIds, on){
 function keepFrozenStores(weekKey, fn){
   var ids=frozenStoreIds(weekKey);
   if(!ids.length) return fn();
-  var kept=getWeek(weekKey).shifts.filter(function(s){ return ids.indexOf(s.storeId)>=0; });
+  var kept=clone(getWeek(weekKey).shifts.filter(function(s){ return ids.indexOf(s.storeId)>=0; })); // copies: fn may change shifts in place
   var r=fn(), w=getWeek(weekKey);
   w.shifts=w.shifts.filter(function(s){ return ids.indexOf(s.storeId)<0; }).concat(kept);
   return r;
@@ -1444,7 +1444,7 @@ function runGeneration(baseWeeks, scopeLabel, askLater, skipWarning){
     // Collapse the per-week saves into a single undo step.
     var before=lastSavedJSON, undoDepth=undoStack.length;
     var guardSnapshot = guardScope ? weekKeys.map(function(wk){
-      var w=getWeek(wk); return {wk:wk, other:w.shifts.filter(function(s){ return guardScope.indexOf(s.storeId)<0; })};
+      var w=getWeek(wk); return {wk:wk, other:clone(w.shifts.filter(function(s){ return guardScope.indexOf(s.storeId)<0; }))};
     }) : null;
     var r=generateWeeks(weekKeys);
     if(guardSnapshot) guardSnapshot.forEach(function(sn){
@@ -2837,7 +2837,11 @@ function materializeFixedPatterns(weekKey){
   // A locked store keeps its shifts exactly as they are; the others are rebuilt.
   var lockedIds=frozenStoreIds(weekKey);
   var lockedShifts=week.shifts.filter(function(s){ return lockedIds.indexOf(s.storeId)>=0; });
-  week.shifts = week.shifts.filter(function(s){ return s.source!=="fixed" && lockedIds.indexOf(s.storeId)<0; });
+  // A day where one piece was edited by hand or shortened by the generator is not rebuilt (see
+  // `already` below), so its remaining fixed pieces must stay: dropping them would lose hours.
+  var editedDays={};
+  week.shifts.forEach(function(s){ if(s.source!=="fixed" && lockedIds.indexOf(s.storeId)<0) editedDays[s.employeeId+"|"+s.date]=true; });
+  week.shifts = week.shifts.filter(function(s){ return (s.source!=="fixed" || editedDays[s.employeeId+"|"+s.date]) && lockedIds.indexOf(s.storeId)<0; });
   var dates=weekDates(weekKey);
   var floating={}; // store|date where a fixed day got a floating break
   state.employees.forEach(function(emp){
@@ -2878,6 +2882,35 @@ function materializeFixedPatterns(weekKey){
   });
   week.fixedSynced=true;
   saveState();
+}
+// One piece of a fixed day was deleted or moved to another day by hand: what's left of that day is
+// now a deliberate choice, so the next rebuild must not bring the full fixed day back.
+function keepRestOfDayAsSet(week, empId, ds){
+  week.shifts.forEach(function(s){ if(s.employeeId===empId && s.date===ds && s.source==="fixed") s.source="manual"; });
+}
+/* Fixed days with a break that only have one, clearly shorter, edited piece left, from this week on
+   (or in the week on screen): either cut short on purpose, or a half lost to the rebuild bug fixed
+   in 1.23. Listed in the summary bar so it never goes unnoticed; nothing is changed by itself. */
+function findIncompleteFixedDays(){
+  var scope=myStoreScope(), from=weekKeyOf(new Date()), out=[];
+  Object.keys(state.weeks).sort().forEach(function(wk){
+    if(wk<from && wk!==state.ui.currentWeekKey) return;
+    var byDay={};
+    (state.weeks[wk].shifts||[]).forEach(function(s){ var k=s.employeeId+"|"+s.date; (byDay[k]=byDay[k]||[]).push(s); });
+    Object.keys(byDay).forEach(function(k){
+      var list=byDay[k], s=list[0], emp=getEmployee(s.employeeId);
+      if(list.length!==1 || s.source==="fixed" || !emp || (scope && scope.indexOf(s.storeId)<0)) return;
+      var dow=dowFromDate(parseDateStr(s.date));
+      var short=(emp.fixedPattern||[]).some(function(fp){
+        if(fp.dow!==dow || !(fp.hasBreak || (fp.breakStart && fp.breakEnd))) return false;
+        var from=toMin(fp.startTime), to=toMin(fp.endTime);
+        var brk=fp.breakStart && fp.breakEnd ? toMin(fp.breakEnd)-toMin(fp.breakStart) : 60;
+        return to-from-brk-(toMin(s.end)-toMin(s.start))>=120 && isEmployeeAvailable(emp.id, s.date, from, to);
+      });
+      if(short) out.push({weekKey:wk, storeId:s.storeId, employeeId:emp.id, date:s.date, start:s.start, end:s.end});
+    });
+  });
+  return out.sort(function(a,b){ return a.date<b.date?-1:a.date>b.date?1:0; });
 }
 /* storeIds===null means "applies to every store" (the default). An explicit array — including an
    empty one, which means the user unchecked every store — restricts it to just those stores.
@@ -5520,7 +5553,20 @@ function renderSummaryBar(validation){
   var conflictCount = validation.absenceConflicts.length + validation.doubleBookings.length + validation.storeRestrictionConflicts.length + validation.fixedPatternOverageConflicts.length + validation.shortShiftConflicts.length + validation.splitGapConflicts.length + validation.missingBreakConflicts.length + validation.workDaysOverConflicts.length;
   parts.push("<div class='summary-item "+(conflictCount?"danger":"ok")+"'><span class='summary-dot'></span>"+conflictCount+" conflit(s) / avertissement(s) (survoler un créneau en rouge pour le détail)</div>");
   parts.push("<div class='summary-item "+(validation.saturdayRuleViolations.length?"warn":"ok")+"'><span class='summary-dot'></span>"+validation.saturdayRuleViolations.length+" non-conformité(s) règle samedi</div>");
+  var incomplete=findIncompleteFixedDays();
+  if(incomplete.length) parts.push("<button type='button' class='btn' data-action='incomplete-fixed' style='border-color:var(--danger);color:var(--danger)'>⚠ "+incomplete.length+" journée(s) fixe(s) incomplète(s) — voir la liste</button>");
   el.innerHTML=parts.join("");
+  var incBtn=el.querySelector("[data-action=incomplete-fixed]");
+  if(incBtn) incBtn.addEventListener("click", function(){
+    askChoice("Journées fixes incomplètes", "Il ne reste qu'une partie de ces journées d'horaire fixe : à vérifier, sauf si elles ont été raccourcies exprès. Cliquez pour ouvrir la semaine."+(incomplete.length>12?" (12 premières sur "+incomplete.length+")":""),
+      incomplete.slice(0,12).map(function(x){
+        var store=getStore(x.storeId);
+        return {value:x, label:escAttr(getEmployee(x.employeeId).name)+" — "+fmtHuman(parseDateStr(x.date))+", "+x.start+"–"+x.end+" ("+escAttr(store?store.name:"?")+")"};
+      }), function(x){
+        function go(){ state.ui.currentWeekKey=x.weekKey; state.ui.currentStoreId=x.storeId; saveState(); renderSchedule(); }
+        if(draft) leaveDraft(go); else go();
+      }, true);
+  });
 
   if(window.__lastGaps && window.__lastGaps.length){
     gapsEl.style.display="block";
@@ -6127,6 +6173,7 @@ function onDragEnd(e){
     // Dragged out of every day column (sidebar, header, page margin, ...) — same "Supprimer" as
     // the edit modal's delete button, just via drag; the global undo stack covers it either way.
     week.shifts=week.shifts.filter(function(s){return s.id!==shift.id;});
+    keepRestOfDayAsSet(week, shift.employeeId, shift.date);
     rebalanceBreaks(weekKey, shift.storeId, shift.date);
     saveState(); renderSchedule();
     return;
@@ -6147,6 +6194,7 @@ function onDragEnd(e){
   shift.date=targetDate;
   shift.start=fromMin(newStart); shift.end=fromMin(newEnd);
   if(shift.source==="fixed") shift.source="manual"; // manual edit overrides the recurring pattern from now on
+  if(targetDate!==ds.originDate) keepRestOfDayAsSet(week, shift.employeeId, ds.originDate);
   if(targetDate!==ds.originDate){ // moved to another day: re-spread breaks on both days
     rebalanceBreaks(weekKey, ds.storeId, ds.originDate);
     rebalanceBreaks(weekKey, ds.storeId, targetDate);
@@ -7768,7 +7816,7 @@ function init(){
 var ADMIN_LIGHT_SAFE=".tab-btn,.store-tab-btn,.nav-item,.nav-toggle,#btn-prev-week,#btn-next-week,#btn-today,"+
   "#mp-prev,#mp-next,#mh-prev,#mh-next,#mh-today,#btn-data-prev,#btn-data-next,#btn-data-year,#data-month,"+
   "#lf-emp,#lf-type,#lf-status,#lf-reset,[data-action=back],[data-action=edit-emp],[data-action=profile],"+
-  "[data-action=cancel],[data-action=toggle-archived],#btn-print-all,#btn-files-menu,#btn-export,#btn-export-params,#btn-logout,"+
+  "[data-action=cancel],[data-action=incomplete-fixed],[data-action=toggle-archived],#btn-print-all,#btn-files-menu,#btn-export,#btn-export-params,#btn-logout,"+
   "#print-close-overlay,[data-action=proposal-view],[data-action=proposal-close],.modal-overlay[data-light-safe],[data-action=doc-download],#ep-phone-link,#ep-email-link";
 function adminLightBlock(){ alert("Mode consultation (admin léger) : vous voyez tout, mais vous ne pouvez rien modifier ici."); }
 function setupAdminLightGuard(){
