@@ -695,7 +695,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.26</span></footer>
+<footer class="app-version">Version <span id="app-version">1.27</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -2490,6 +2490,7 @@ function approveProposal(p){
       endDraft();
       var wasShared=weekShareStatus(p.week_key, [store])==="shared";
       setStoreShifts(p.week_key, p.store_id, applyProposalChanges(storeShifts(p.week_key, p.store_id), p));
+      p.changes.forEach(function(c){ if(!c.after.length) keepRestOfDayAsSet(getWeek(p.week_key), c.employeeId, c.date, p.store_id); });
       if(wasShared) shareWeek(p.week_key, [store]); // approving also validates it for the team
       saveState();
     });
@@ -3004,6 +3005,7 @@ function materializeFixedPatterns(weekKey){
       dates.forEach(function(d){
         if(dowFromDate(d)!==fp.dow) return;
         var ds=dateStr(d);
+        if((week.fixedRemoved||{})[emp.id+"|"+ds]) return; // taken off that day by hand, this week only
         if(!isEmployeeAvailable(emp.id, ds, toMin(fp.startTime), toMin(fp.endTime))) return;
         var fpStore=getStore(fp.storeId);
         if(fpStore && !resolveStoreHours(fpStore, ds)) return; // store closed that day (public holiday, closed weekday)
@@ -3039,8 +3041,15 @@ function materializeFixedPatterns(weekKey){
   saveState();
 }
 // One piece of a fixed day was deleted or moved to another day by hand: what's left of that day is
-// now a deliberate choice, so the next rebuild must not bring the full fixed day back.
-function keepRestOfDayAsSet(week, empId, ds){
+// now a deliberate choice, so the next rebuild must not bring the full fixed day back. When nothing
+// is left, week.fixedRemoved = {"employeeId|date": storeId} remembers it: unlocking the week or
+// editing a profile rebuilds the fixed days, and this one has to stay empty.
+function keepRestOfDayAsSet(week, empId, ds, storeId){
+  var emp=getEmployee(empId);
+  if(!draft && emp && hasFixedPatternDay(emp, dowFromDate(parseDateStr(ds))) && !week.shifts.some(function(s){ return s.employeeId===empId && s.date===ds; })){
+    week.fixedRemoved=week.fixedRemoved||{};
+    week.fixedRemoved[empId+"|"+ds]=storeId;
+  }
   week.shifts.forEach(function(s){ if(s.employeeId===empId && s.date===ds && s.source==="fixed") s.source="manual"; });
 }
 /* Fixed days with a break that only have one, clearly shorter, edited piece left, from this week on
@@ -6328,7 +6337,7 @@ function onDragEnd(e){
     // Dragged out of every day column (sidebar, header, page margin, ...) — same "Supprimer" as
     // the edit modal's delete button, just via drag; the global undo stack covers it either way.
     week.shifts=week.shifts.filter(function(s){return s.id!==shift.id;});
-    keepRestOfDayAsSet(week, shift.employeeId, shift.date);
+    keepRestOfDayAsSet(week, shift.employeeId, shift.date, shift.storeId);
     rebalanceBreaks(weekKey, shift.storeId, shift.date);
     saveState(); renderSchedule();
     return;
@@ -6349,7 +6358,7 @@ function onDragEnd(e){
   shift.date=targetDate;
   shift.start=fromMin(newStart); shift.end=fromMin(newEnd);
   if(shift.source==="fixed") shift.source="manual"; // manual edit overrides the recurring pattern from now on
-  if(targetDate!==ds.originDate) keepRestOfDayAsSet(week, shift.employeeId, ds.originDate);
+  if(targetDate!==ds.originDate) keepRestOfDayAsSet(week, shift.employeeId, ds.originDate, shift.storeId);
   if(targetDate!==ds.originDate){ // moved to another day: re-spread breaks on both days
     rebalanceBreaks(weekKey, ds.storeId, ds.originDate);
     rebalanceBreaks(weekKey, ds.storeId, targetDate);
@@ -6493,6 +6502,7 @@ function openShiftModal(shiftId, weekKey){
     if(!confirm("Supprimer ce créneau ?")) return;
     var idsToRemove=dayShifts.map(function(s){return s.id;});
     week.shifts=week.shifts.filter(function(s){return idsToRemove.indexOf(s.id)<0;});
+    keepRestOfDayAsSet(week, shift.employeeId, shift.date, shift.storeId);
     saveState(); root.innerHTML=""; renderSchedule();
   });
   root.querySelector("[data-action=save]").addEventListener("click", function(){
@@ -6520,6 +6530,7 @@ function openShiftModal(shiftId, weekKey){
     } else {
       week.shifts.push({id:uid(), storeId:shift.storeId, employeeId:newEmpId, date:shift.date, start:s, end:e, source:newSource, locked:locked, note:shift.note||""});
     }
+    if(newEmpId!==shift.employeeId) keepRestOfDayAsSet(week, shift.employeeId, shift.date, shift.storeId); // given to someone else
     saveState(); root.innerHTML=""; renderSchedule();
   });
 }
@@ -8031,6 +8042,14 @@ function startApp(){
     var fixScope = genGuardScope();
     var fixSnapshot = fixScope ? week.shifts.filter(function(s){ return fixScope.indexOf(s.storeId)<0; }) : null;
     var beforeCount=week.shifts.filter(function(s){return s.source==="fixed" && (!fixScope || fixScope.indexOf(s.storeId)>=0);}).length;
+    // Fixed days taken off by hand this week stay off unless the user wants them back.
+    var removed=Object.keys(week.fixedRemoved||{}).filter(function(k){
+      var p=k.split("|");
+      return (!fixScope || fixScope.indexOf(week.fixedRemoved[k])>=0) && getEmployee(p[0]) && !week.shifts.some(function(s){ return s.employeeId===p[0] && s.date===p[1]; });
+    });
+    if(removed.length && confirm("Jour(s) fixe(s) supprimé(s) à la main cette semaine :\n"+
+        removed.map(function(k){ var p=k.split("|"); return "• "+getEmployee(p[0]).name+", "+p[1].split("-").reverse().join("."); }).join("\n")+
+        "\n\nLes remettre ? « Annuler » les laisse supprimés.")) removed.forEach(function(k){ delete week.fixedRemoved[k]; });
     week.fixedSynced=false;
     materializeFixedPatterns(state.ui.currentWeekKey);
     if(fixSnapshot) week.shifts = week.shifts.filter(function(s){ return fixScope.indexOf(s.storeId)>=0; }).concat(fixSnapshot);
