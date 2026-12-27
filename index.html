@@ -694,7 +694,7 @@ body.is-admin-light .emp-row.draggable{cursor:default;pointer-events:none;}
     <div class="card" id="card-documents"></div>
   </section>
 </main>
-<footer class="app-version">Version <span id="app-version">1.24</span></footer>
+<footer class="app-version">Version <span id="app-version">1.25</span></footer>
 
 <div id="printArea"></div>
 <button type="button" id="print-close-overlay">✕ Fermer l'aperçu</button>
@@ -986,7 +986,7 @@ var lastSavedJSON=null;
 function saveState(){
   var json=JSON.stringify(state);
   if(lastSavedJSON!==null && json!==lastSavedJSON){
-    undoStack.push(lastSavedJSON);
+    undoStack.push(historyStep(lastSavedJSON));
     if(undoStack.length>50) undoStack.shift();
     redoStack.length=0; // a fresh change invalidates whatever could have been redone
   }
@@ -1003,29 +1003,51 @@ function persistState(json){
     scheduleSync();
   } else localStorage.setItem(STORAGE_KEY, json);
 }
-function undoLastChange(){
-  if(!undoStack.length){ alert("Rien à annuler."); return; }
-  var prev=undoStack.pop();
-  redoStack.push(lastSavedJSON);
-  if(redoStack.length>50) redoStack.shift();
-  state=JSON.parse(prev);
-  lastSavedJSON=prev;
-  persistState(prev);
+/* Undo / redo steps are full copies of the state: {json, at}. `at` is the number of the last change
+   received from someone else when the copy was taken; going back to it re-applies the ones received
+   since (remoteLog), so only this page's own changes are undone. */
+var remoteLog=[], remoteSeq=0; // [{seq, key, old: row or null, now: row or null}]
+function historyStep(json){ return {json:json, at:remoteSeq}; }
+function logRemoteChange(key, old, now){
+  remoteLog.push({seq:++remoteSeq, key:key, table:(now||old).table, old:old?old.row:null, now:now?now.row:null});
+  if(remoteLog.length%1000) return;
+  var oldest=remoteSeq; // drop what no step still needs
+  [undoStack, redoStack, draft&&draft.undo, draft&&draft.redo].forEach(function(l){ (l||[]).forEach(function(h){ if(h.at<oldest) oldest=h.at; }); });
+  remoteLog=remoteLog.filter(function(c){ return c.seq>oldest; });
+}
+// Puts a step back in place, with the others' later changes on top.
+function restoreStep(step){
+  state=JSON.parse(step.json);
+  remoteLog.forEach(function(c){
+    if(c.seq<=step.at) return;
+    var row=c.now||c.old;
+    if(c.table==="shifts" && isDraftScope(row.week_key, row.store_id)) return; // already in the draft's own copy
+    if(!c.now){ removeRowFromState({table:c.table, row:c.old}); return; }
+    var here=pageRow(c.key, c.table, [c.old, c.now]), data=c.now.data;
+    if(c.table==="shifts"){ if(c.old && c.old.week_key!==c.now.week_key) removeRowFromState({table:c.table, row:c.old}); }
+    else if(here && c.old) data=merge3(c.old.data, data, here.row.data);
+    putRowInState({table:c.table, row:Object.assign({}, c.now, {data:data})});
+  });
+  var json=JSON.stringify(state);
+  lastSavedJSON=json;
+  persistState(json);
   localStorage.setItem(SAVED_AT_KEY, String(Date.now()));
   updateUndoRedoButtons();
   renderAll();
 }
+function undoLastChange(){
+  if(!undoStack.length){ alert("Rien à annuler."); return; }
+  var prev=undoStack.pop();
+  redoStack.push(historyStep(lastSavedJSON));
+  if(redoStack.length>50) redoStack.shift();
+  restoreStep(prev);
+}
 function redoLastChange(){
   if(!redoStack.length){ alert("Rien à rétablir."); return; }
   var next=redoStack.pop();
-  undoStack.push(lastSavedJSON);
+  undoStack.push(historyStep(lastSavedJSON));
   if(undoStack.length>50) undoStack.shift();
-  state=JSON.parse(next);
-  lastSavedJSON=next;
-  persistState(next);
-  localStorage.setItem(SAVED_AT_KEY, String(Date.now()));
-  updateUndoRedoButtons();
-  renderAll();
+  restoreStep(next);
 }
 function updateUndoRedoButtons(){
   var btn=document.getElementById("btn-redo");
@@ -1458,7 +1480,7 @@ function runGeneration(baseWeeks, scopeLabel, askLater, skipWarning){
         return n + getWeek(wk).shifts.filter(function(s){ return s.source==="auto" && guardScope.indexOf(s.storeId)>=0; }).length;
       }, 0);
     }
-    undoStack.length=undoDepth; undoStack.push(before);
+    undoStack.length=undoDepth; undoStack.push(historyStep(before));
     window.__lastGaps=r.gaps;
     renderSchedule();
     if(!r.weekKeys.length){ alert(r.frozen.length ? "Rien à générer : semaine(s) figée(s) ("+r.frozen.map(weekDisplay).join(", ")+")." : "Rien à générer."); return; }
@@ -1522,7 +1544,7 @@ function saveJSONFile(fileName, quiet, data){
 // same migrations as data loaded from the browser; the previous state stays on the undo stack.
 function applyImportedData(data){
   if(!data || !Array.isArray(data.stores)) throw new Error("format invalide");
-  undoStack.push(lastSavedJSON);
+  undoStack.push(historyStep(lastSavedJSON));
   var ui=state && state.ui;
   state=migrateState(JSON.parse(JSON.stringify(data)));
   if(ONLINE && ui) state.ui=ui; // online, where you stand is your own, not the file's
@@ -1535,7 +1557,7 @@ function clearAllData(){
     var typed=prompt("Effacer TOUTES les données en ligne, pour tous les utilisateurs (magasins, employés, règles, jours fériés, plannings) ?\n\nPensez à exporter avant. Pour confirmer, tapez EFFACER :");
     if(typed!=="EFFACER") return;
   } else if(!confirm("Effacer toutes les données de ce navigateur (profils magasins et employés, règles, jours fériés, plannings) ?\n\nPensez à exporter avant. « Annuler » en haut permet de revenir en arrière tant que la page reste ouverte.")) return;
-  undoStack.push(lastSavedJSON);
+  undoStack.push(historyStep(lastSavedJSON));
   if(!ONLINE) localStorage.removeItem(STORAGE_KEY);
   state=migrateState(null); // fresh default state
   state.stores=[]; state.ui.currentStoreId=null; // start blank: no store profiles either
@@ -1966,6 +1988,7 @@ function syncNow(){
     var old=serverRows[k], e=writableEntry(local[k], old);
     if(old && old.json===e.json) return;
     if(!mayWrite(e) || (old && !mayWrite(old))) return; // e.g. a manager's view of another shop
+    e.row=clone(e.row); // our own copy: e.row holds the page's live objects, which the next edit changes
     (upserts[e.table]=upserts[e.table]||[]).push(e.row); sent.push(["set",k,e]);
   });
   Object.keys(serverRows).forEach(function(k){
@@ -2038,14 +2061,49 @@ function expireOwnWrites(keys){
     }, 15000);
   });
 }
-// A row as it is on this page right now, in the form it would be sent (undefined: not there).
-function localEntry(k, table, rows){
+/* Applies to `onto` what changed between `base` and `changed`: field by field, and item by item for
+   lists of records with an id (absences, holidays, rules...). Anything else is taken whole. */
+function merge3(base, changed, onto){
+  if(stableJSON(base)===stableJSON(changed)) return clone(onto);
+  if(stableJSON(base)===stableJSON(onto)) return clone(changed);
+  function isObj(v){ return !!v && typeof v==="object" && !Array.isArray(v); }
+  function isIdList(v){ return Array.isArray(v) && v.every(function(x){ return isObj(x) && x.id!=null; }); }
+  function find(list, id){ return list.find(function(x){ return x.id===id; }); }
+  if([base,changed,onto].every(isObj)){
+    var out=clone(onto);
+    Object.keys(Object.assign({}, base, changed)).forEach(function(f){
+      if(stableJSON(base[f])===stableJSON(changed[f])) return;
+      if(changed[f]===undefined) delete out[f]; else out[f]=merge3(base[f], changed[f], out[f]);
+    });
+    return out;
+  }
+  // a list not created yet counts as empty
+  if([base,changed,onto].some(function(v){ return isIdList(v) && v.length; })){ base=base||[]; changed=changed||[]; onto=onto||[]; }
+  if([base,changed,onto].every(isIdList)){
+    var list=onto.filter(function(x){ return !find(base, x.id) || find(changed, x.id); }).map(function(x){
+      var b=find(base, x.id), c=find(changed, x.id);
+      return b && c ? merge3(b, c, x) : clone(c||x);
+    });
+    changed.forEach(function(c){
+      if(find(list, c.id)) return;
+      var b=find(base, c.id);
+      if(!b || stableJSON(b)!==stableJSON(c)) list.push(clone(c)); // added, or edited here while removed there: kept
+    });
+    return list;
+  }
+  return clone(changed);
+}
+// A row as it is on this page right now (undefined: not there); localEntry: in the form it would be sent.
+function pageRow(k, table, rows){
   var s=Object.assign({}, officialState()), weeks={};
   rows.forEach(function(r){ if(r && r.week_key && s.weeks[r.week_key]) weeks[r.week_key]=s.weeks[r.week_key]; });
   s.weeks=weeks;
   if(table!=="stores") s.stores=[];
   if(table!=="employees") s.employees=[];
-  var e=stateToRows(s)[k];
+  return stateToRows(s)[k];
+}
+function localEntry(k, table, rows){
+  var e=pageRow(k, table, rows);
   return e && writableEntry(e, serverRows[k]);
 }
 /* Takes in one row as the server has it (entry null: deleted there). A change made on this page and
@@ -2060,15 +2118,11 @@ function applyServerRow(k, entry){
   var mine=localEntry(k, table, [old && old.row, entry && entry.row]);
   var changedHere = (mine ? mine.json : "")!==(old ? old.json : "") && mayWrite(mine||old);
   if(entry) serverRows[k]=entry; else delete serverRows[k];
+  logRemoteChange(k, old, entry);
   if(changedHere){
     scheduleSync();
     if(!mine || !entry || !old || table==="shifts") return false;
-    var base=old.row.data, local=mine.row.data, merged=clone(entry.row.data);
-    if([base,local,merged].some(function(d){ return !d || typeof d!=="object" || Array.isArray(d); })) return false;
-    Object.keys(Object.assign({}, base, local)).forEach(function(f){
-      if(stableJSON(local[f])===stableJSON(base[f])) return;
-      if(local[f]===undefined) delete merged[f]; else merged[f]=clone(local[f]);
-    });
+    var merged=merge3(old.row.data, mine.row.data, entry.row.data);
     putRowInState(rowEntry(table, Object.assign({}, entry.row, {data:merged})));
     return true;
   }
@@ -8025,7 +8079,7 @@ function startApp(){
     if(clearSnapshot) clearSnapshot.forEach(function(sn){
       var w=getWeek(sn.wk); w.shifts = w.shifts.filter(function(s){ return clearScope.indexOf(s.storeId)>=0; }).concat(sn.other);
     });
-    undoStack.length=undoDepth; undoStack.push(before);
+    undoStack.length=undoDepth; undoStack.push(historyStep(before));
     window.__lastGaps=[];
     renderSchedule();
   });
